@@ -4,7 +4,3 @@ subprojects/*
 !subprojects/lh
 __pycache__/
 *.log
-
-# Прошивка и калибровки телефона: чужие файлы, в репозиторий не кладём
-firmware/*
-!firmware/README.md
