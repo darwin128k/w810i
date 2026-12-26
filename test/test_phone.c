@@ -2,6 +2,7 @@
 #include "w810i/emulator.h"
 #include "w810i/mbn.h"
 #include "w810i/proc.h"
+#include "w810i/touch.h"
 #include <cjson/cJSON.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -47,6 +48,61 @@ static void check_firmware(void)
     CHECK(!mbn_load(file, sizeof(file) - 1, &s, &why) && !mbn_load(file, 10, &s, &why));
     put32(file + 0x380 + 3, 0x45ffffff); /* наложение */
     CHECK(!mbn_load(file, sizeof(file), &s, &why));
+}
+
+/* Список из пяти строк по 23 точки: полоса на строке bar, текст — в первых rows строках. */
+static uint8_t screen[SCREEN_W * SCREEN_H * 4];
+static void paint(int x0, int y0, int x1, int y1, int r, int g, int b)
+{
+    for (int y = y0; y < y1; y++) {
+        for (int x = x0; x < x1; x++) {
+            uint8_t *p = screen + (y * SCREEN_W + x) * 4;
+            p[0] = (uint8_t)r; p[1] = (uint8_t)g; p[2] = (uint8_t)b; p[3] = 255;
+        }
+    }
+}
+static void paint_list(int bar, int rows, int height)
+{
+    paint(0, 0, SCREEN_W, SCREEN_H, 255, 100, 0);
+    if (bar >= 0) { paint(0, 54 + bar * 23, 140, 54 + bar * 23 + height, 250, 250, 250); }
+    for (int i = 0; i < rows; i++) { for (int x = 10; x < 60; x += 6) { paint(x, 60 + i * 23, x + 3, 70 + i * 23, 40, 40, 40); } }
+}
+static void check_touch(void)
+{
+    Touch t;
+    TouchBar bar;
+    paint_list(1, 4, 28);
+    CHECK(touch_find_bar(screen, &bar) && bar.top == 77 && bar.bottom == 105 && !touch_is_grid(screen));
+    CHECK(touch_start(&t, screen, 20, 210, 0) == KEY_SOFT_LEFT && touch_start(&t, screen, 160, 210, 0) == KEY_SOFT_RIGHT);
+    CHECK(touch_start(&t, screen, 88, 210, 0) == KEY_SELECT && touch_start(&t, screen, 50, 90, 0) == KEY_SELECT && !t.active);
+    CHECK(touch_start(&t, screen, 10, 30, 0) == KEY_LEFT && touch_start(&t, screen, 170, 30, 0) == KEY_RIGHT);
+    CHECK(touch_start(&t, screen, 50, 160, 0) == KEY_NONE && !t.active); /* ниже последней строки */
+    CHECK(touch_start(&t, screen, 50, 65, 0) == KEY_UP && t.active);
+    paint_list(0, 4, 28);
+    CHECK(touch_step(&t, screen, true, 200) == KEY_SELECT && !t.active);
+
+    CHECK(touch_start(&t, screen, 50, 134, 0) == KEY_DOWN);
+    CHECK(touch_step(&t, screen, true, 200) == KEY_NONE && t.active); /* экран ещё старый */
+    paint_list(1, 5, 48); /* строка раскрылась и сдвинула соседей */
+    CHECK(touch_step(&t, screen, false, 300) == KEY_NONE && touch_step(&t, screen, true, 300) == KEY_DOWN && t.active);
+    paint_list(2, 5, 48);
+    CHECK(touch_step(&t, screen, false, 900) == KEY_SELECT && !t.active);
+
+    CHECK(touch_start(&t, screen, 50, 157, 0) == KEY_DOWN);
+    paint_list(0, 5, 28);
+    CHECK(touch_step(&t, screen, true, 200) == KEY_NONE && !t.active); /* ушли по кругу */
+    CHECK(touch_start(&t, screen, 50, 157, 0) == KEY_DOWN);
+    CHECK(touch_step(&t, screen, true, 5000) == KEY_NONE && !t.active); /* телефон не ответил */
+
+    paint_list(-1, 0, 0);
+    CHECK(!touch_find_bar(screen, &bar) && touch_start(&t, screen, 80, 100, 0) == KEY_NONE && !t.active);
+    for (int i = 0; i < 12; i++) { for (int k = 0; k < 24; k += 4) {
+        int x = 20 + i % 3 * 56 + k, y = 53 + i / 3 * 35;
+        paint(x, y, x + 2, y + 20, 20, 60, 20);
+    } }
+    CHECK(touch_is_grid(screen) && touch_start(&t, screen, 30, 60, 0) == KEY_1 && touch_start(&t, screen, 30, 130, 0) == KEY_7);
+    CHECK(touch_start(&t, screen, 30, 170, 0) == KEY_STAR && touch_start(&t, screen, 90, 170, 0) == KEY_0);
+    CHECK(touch_start(&t, screen, 175, 195, 0) == KEY_HASH && !t.active);
 }
 
 int main(int argc, char **argv)
@@ -119,6 +175,7 @@ int main(int argc, char **argv)
     CHECK(!emulator_live_profile("{oops", 3, NULL, 0));
 
     check_firmware();
+    check_touch();
     size_t n = SCREEN_W * SCREEN_H * 4;
     char *hex = malloc(n + 1);
     uint32_t *pixels = malloc(SCREEN_W * SCREEN_H * 4);

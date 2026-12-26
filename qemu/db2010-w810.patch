@@ -746,7 +746,7 @@ index 9e21ee4081..1877723108 100644
              qdict_put_int(frame, "cursor_start", s->panel->started_cursor);
              qdict_put_int(frame, "cursor_end", s->panel->cursor);
 diff --git a/hw/arm/db2010-dsp-peer.c b/hw/arm/db2010-dsp-peer.c
-index 8b38516ea9..66c96c8b32 100644
+index 8b38516ea9..657ae4716b 100644
 --- a/hw/arm/db2010-dsp-peer.c
 +++ b/hw/arm/db2010-dsp-peer.c
 @@ -7,6 +7,17 @@
@@ -776,14 +776,14 @@ index 8b38516ea9..66c96c8b32 100644
                      !p->state.ring4_buffered_words || p->state.audio.active || p->state.audio.completed) {
                      return "dsp_peer_audio_start_lifecycle_unmodeled";
                  }
-@@ -376,38 +387,29 @@ const char *dsp_peer_submit_fault(DB2010FaLink *s)
+@@ -376,38 +387,31 @@ const char *dsp_peer_submit_fault(DB2010FaLink *s)
                  /* Original startup request: format4/rate48000/stereo with the
                   * inherited synthetic zero-stage coefficient query. This is
                   * configuration acceptance, not codec or data consumption. */
 +                /* One rule covers every captured request: rate enum, output
-+                 * enum (2:44100, 3:48000), one optional rational FIR stage,
++                 * enum (1:16000, 2:44100, 3:48000), one optional rational FIR stage,
 +                 * codec and its cc0x trailer. Mono sign-extends option FF.
-+                 * Word4 is1 for file players and 0 for Demo Tour video. */
++                 * Word4 is 1 for file players and 0 for the AAC track of a video. */
 +                static const struct { uint8_t output, ratio, divide; } rates[] = {
 +                    [3] = {3, 3, 1}, [4] = {2, 2, 1}, [5] = {3, 2, 1}, [6] = {3, 3, 2}, [7] = {2, 1}, [8] = {3, 1},
 +                };
@@ -791,12 +791,14 @@ index 8b38516ea9..66c96c8b32 100644
 +                bool stereo = m->words[3] == 1;
 +                bool known = count == 25 && index < ARRAY_SIZE(rates) && rates[index].output &&
 +                    m->words[3] <= 1 && (codec == 1 || codec == 2);
-+                bool fir = known && rates[index].ratio > 1;
++                /* Speech-band filters let 16 kHz go out as it is. */
++                bool direct = known && index == 3 && m->words[6] == 1;
++                bool fir = known && !direct && rates[index].ratio > 1;
                  uint16_t setup[] = {
 -                    0x0e00, 8, 1, 2, 1, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
 -                    0xffff, 0xffff, 0xffff, 0, 0, 1, 0, 0xcc02, 18
-+                    0x0e00, index, stereo, codec, codec == 1 && index == 3 && !m->words[5] ? 0 : 1,
-+                    known ? rates[index].output : 0, fir, fir ? rates[index].ratio : 0, 0, 0,
++                    0x0e00, index, stereo, codec, codec == 1 && !m->words[5] ? 0 : 1,
++                    direct ? 1 : known ? rates[index].output : 0, fir, fir ? rates[index].ratio : 0, 0, 0,
 +                    fir ? rates[index].divide : 0, 0, 0, fir ? 32 : 0, 0, 0,
 +                    fir ? 0 : 0xffff, 0xffff, 0xffff, fir, 0, stereo ? 1 : 0xffff, 0, 0xcc00 + codec, 18
                  };
@@ -835,7 +837,7 @@ index 8b38516ea9..66c96c8b32 100644
                      return "dsp_peer_mma_setup_unmodeled";
                  }
                  if (p->state.mma_mode != 3 || !p->state.ring4_registered) {
-@@ -470,7 +472,7 @@ const char *dsp_peer_submit_fault(DB2010FaLink *s)
+@@ -470,7 +474,7 @@ const char *dsp_peer_submit_fault(DB2010FaLink *s)
                   * already-supported bulk ring prefill. It supplies source
                   * bytes only; consumption still waits for native mode0. */
                  if (!p->state.mma_configured ||
@@ -844,7 +846,7 @@ index 8b38516ea9..66c96c8b32 100644
                      (p->state.mma_mode != 3 && p->state.mma_mode != 0 &&
                       !(p->state.mma_mode == 2 && p->state.audio.paused)) || !p->state.ring4_registered ||
                      (p->state.audio.eof && !p->config.mma_drain) ||
-@@ -523,10 +525,10 @@ const char *dsp_peer_submit_fault(DB2010FaLink *s)
+@@ -523,10 +527,10 @@ const char *dsp_peer_submit_fault(DB2010FaLink *s)
          return "dsp_peer_midi_bank_unmodeled";
      }
      if (framed_dma && p->config.mma_mode && m->words[2] == 18) {
@@ -857,7 +859,7 @@ index 8b38516ea9..66c96c8b32 100644
              !p->state.mma_configured || p->state.mma_mode != 3 ||
              !p->state.ring4_registered ||
              p->state.audio.coefficient_ready || p->state.audio.active ||
-@@ -547,7 +549,7 @@ const char *dsp_peer_submit_fault(DB2010FaLink *s)
+@@ -547,7 +551,7 @@ const char *dsp_peer_submit_fault(DB2010FaLink *s)
                (p->state.mma_mode == 2 && p->state.audio.paused)))) || !p->state.ring4_registered) {
              return "dsp_peer_ring_data_lifecycle_unmodeled";
          }
@@ -866,7 +868,30 @@ index 8b38516ea9..66c96c8b32 100644
              return "dsp_peer_mma_coefficients_lifecycle_unmodeled";
          }
      }
-@@ -837,11 +839,10 @@ static void dbdsp_mailbox_complete(DB2010DspPeer *p, const DB2010DspEvent *e)
+@@ -584,16 +588,18 @@ static const char *dbdsp_audio(DB2010DspPeer *p, unsigned logical,
+         case 0x0906: expected = 12; break;
+         case 0x0908: expected = 10; break;
+         case 0x090c:
+-            /* 446A22BC: the observed enable1 payload has a32-bit tap count
+-             * and128/256 coefficients. Native FA adds a trailer and padding.
+-             * Enable0 with count0 allocates eight bytes plus the trailer. */
++            /* 446A22BC: the observed enable1 payload has a16-bit tap count
++             * and128/256 coefficients. The first one is often zero, which
++             * looks like a32-bit count; a 16 kHz source shows it is not.
++             * Native FA adds a trailer and padding. Enable0 with count0
++             * allocates eight bytes plus the trailer. */
+             if (length < 6 || lduw_le_p(data + 4) > 1) {
+                 return "dsp_peer_audio_filter_unmodeled";
+             }
+             expected = 10;
+             if (lduw_le_p(data + 4)) {
+                 if (length < 10) { return "dsp_peer_audio_filter_unmodeled"; }
+-                unsigned taps = ldl_le_p(data + 6);
++                unsigned taps = lduw_le_p(data + 6);
+                 if (taps != 128 && taps != 256) { return "dsp_peer_audio_taps_unmodeled"; }
+                 expected = taps == 128 ? 288 : 544;
+             }
+@@ -837,12 +843,12 @@ static void dbdsp_mailbox_complete(DB2010DspPeer *p, const DB2010DspEvent *e)
                  p->state.phase = DBDSP_RX_WAIT;
                  p->state.mma_requests++;
                  if (p->config.mma_buffer) { p->state.mma_configured = true; }
@@ -877,11 +902,14 @@ index 8b38516ea9..66c96c8b32 100644
 +                p->state.audio.source_rate = hz[s->fa_mailbox.words[2]]; /* validated above */
                  p->state.audio.source_channels = s->fa_mailbox.words[3] + 1;
 -                p->state.audio.source_codec = s->fa_mailbox.words[2] == 3 ? 1 : 0;
+-                p->state.audio.coefficient_ready = false;
 +                p->state.audio.source_codec = s->fa_mailbox.words[4] == 1 ? 1 : 0;
-                 p->state.audio.coefficient_ready = false;
++                /* Without a FIR stage there are no coefficients to wait for. */
++                p->state.audio.coefficient_ready = audio_needs_fir(p) && !s->fa_mailbox.words[7];
              } else {
                  dbdsp_mma_mode(p, s->fa_mailbox.words[2], e->now);
-@@ -1002,7 +1003,7 @@ static void dbdsp_transfer_complete(DB2010DspPeer *p, const DB2010DspEvent *e)
+                 if (p->config.mma_playback && p->state.mma_mode == 0) {
+@@ -1002,7 +1008,7 @@ static void dbdsp_transfer_complete(DB2010DspPeer *p, const DB2010DspEvent *e)
              1404, 1798, 607, -1383, -2506, -1531, 1128, 3414,
              3068, -410, -4818, -6262, -1716, 8576, 20625, 28706
          };

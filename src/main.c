@@ -4,6 +4,7 @@
 #include "w810i/host.h"
 #include "w810i/keyboard.h"
 #include "w810i/text.h"
+#include "w810i/touch.h"
 #include <lh/os/app.h>
 #include <lh/os/app/backend/system.h>
 #include <lh/os/env.h>
@@ -35,6 +36,8 @@ typedef struct App {
     Canvas face, screen, view; /* корпус, экран телефона, готовая картинка окна */
     Emulator *phone;
     KeyQueue keys;
+    Touch touch;
+    uint64_t changed_at; /* когда экран телефона менялся */
     float scale, k; /* точка экрана телефона и пиксель фото в единицах окна */
     int width, height;
     unsigned serial, shown;
@@ -146,6 +149,17 @@ static int menu_at(const App *a, float x, float y)
     return clamp((int)(y - b.y - 1) / menu_row(a), ACT_COUNT - 1);
 }
 static void click_key(App *a, Key key) { keys_press(&a->keys, key); keys_release(&a->keys, key); }
+static bool on_screen(const App *a, float x, float y)
+{
+    Box b = lcd(a);
+    return x >= b.x && y >= b.y && x < b.x + b.w && y < b.y + b.h;
+}
+static void touch(App *a, float x, float y)
+{
+    Box b = lcd(a);
+    if (!a->serial || a->keys.count) { return; } /* прошлые нажатия ещё не дошли */
+    click_key(a, touch_start(&a->touch, a->screen.pixels, (int)((x - b.x) * SCREEN_W / b.w), (int)((y - b.y) * SCREEN_H / b.h), lh_os_tick_ms64()));
+}
 static void finish(App *a) { a->finished = true; lh_os_app_quit(&a->app); }
 /* Память сломавшегося или ещё не включившегося телефона не сохраняем. */
 static bool worth_saving(App *a) { return !a->finished && a->serial && !trouble(a) && emulator_alive(a->phone); }
@@ -195,6 +209,7 @@ static void on_input(lh_self_ptr context, const lh_input_event_ptr e)
         Key key = key_from_keyboard(e);
         if (key == KEY_NONE) { break; }
         a->held[code] = key + 1;
+        a->touch.active = false;
         keys_press(&a->keys, key);
         break;
     }
@@ -211,6 +226,8 @@ static void on_input(lh_self_ptr context, const lh_input_event_ptr e)
             open_menu(a, x, y);
         } else if (button == lh_input_button_primary) {
             a->mouse = hit(a, x, y);
+            a->touch.active = false;
+            if (on_screen(a, x, y)) { touch(a, x, y); break; }
             if (a->mouse != KEY_NONE) { keys_press(&a->keys, a->mouse); break; }
             lh_os_window_start_move(&a->window); /* за корпус окно двигает сама система */
         }
@@ -250,7 +267,7 @@ static void on_close(lh_os_window_t *window, lh_os_window_close_reason_t reason,
     lh_os_app_quit(&((App *)context)->app);
 }
 
-/* ---- сценарий --do: wait:мс tap:кнопка click:кнопка menu:номер shot:файл stats status ---- */
+/* ---- сценарий --do: wait:мс tap:кнопка click:кнопка touch:x,y menu:номер shot:файл stats status ---- */
 static void click(App *a, float x, float y)
 {
     static const lh_input_kind_t kinds[] = {lh_input_kind_pointer_down, lh_input_kind_pointer_up};
@@ -282,6 +299,10 @@ static void run_script(App *a, uint64_t now)
             float x, y;
             key_center(key, &x, &y);
             click(a, px(x) * a->k, (y - CROP_Y) * a->k);
+        } else if (!strcmp(step, "touch")) {
+            char *comma = strchr(arg, ',');
+            Box b = lcd(a);
+            click(a, b.x + (atoi(arg) + 0.5f) * a->scale, b.y + ((comma ? atoi(comma + 1) : 0) + 0.5f) * a->scale);
         } else if (!strcmp(step, "menu")) {
             open_menu(a, a->width / 3.f, a->height / 3.f);
             if (*arg) { click(a, a->menu_box.x + 5, a->menu_box.y + menu_row(a) * (atoi(arg) + 0.5f)); }
@@ -320,6 +341,10 @@ static void on_tick(lh_os_window_t *window, lh_ptr context)
         }
         a->shown++;
         a->fresh = true;
+        a->changed_at = now;
+    }
+    if (a->touch.active && !a->keys.count && !a->keys.down) {
+        click_key(a, touch_step(&a->touch, a->screen.pixels, now - a->changed_at > 60, now));
     }
     if (a->closing) { /* не сохранилось — окно остаётся, причина внизу корпуса */
         SaveState state = emulator_save_state(a->phone);

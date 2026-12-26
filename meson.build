@@ -18,7 +18,7 @@ cjson = dependency('libcjson', static: true, default_options: ['default_library=
 
 core = static_library('w810i',
     'src/w810i/emulator.c', 'src/w810i/firmware.c', 'src/w810i/host.c',
-    'src/w810i/keys.c', 'src/w810i/mbn.c', 'src/w810i/proc.c',
+    'src/w810i/keys.c', 'src/w810i/mbn.c', 'src/w810i/proc.c', 'src/w810i/touch.c',
     include_directories: 'include', dependencies: [lh, cjson],
     c_args: ['-DW810_FILES="' + root + '"', '-DW810_WORK="' + work + '"', '-DW810_DISTRO="' + distro + '"'])
 core_dep = declare_dependency(link_with: core, include_directories: 'include', dependencies: [lh, cjson],
