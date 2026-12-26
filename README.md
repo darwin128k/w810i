@@ -64,7 +64,7 @@ flowchart LR
    run here. The emulator understands the commands sent to it and decodes the music itself.
    Video frames are decoded by the firmware.
 4. **The window is a thin shell.** It shows the frames inside a photo of the phone, plays the sound
-   and sends key presses. It is written in C on top of [lh](https://github.com/darwin128K/lh).
+   and sends key presses. It is written in C on top of [lh](https://github.com/darwin128k/lh).
 
 **Clicking the screen.** The W810 never had a touchscreen. When you click a list item, the program
 finds the highlight bar in the picture, moves it with the arrow keys one row at a time, checks where
