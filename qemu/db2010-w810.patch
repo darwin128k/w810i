@@ -1,0 +1,3420 @@
+diff --git a/hw/arm/db2010-aac-lc.c b/hw/arm/db2010-aac-lc.c
+index a2c89fc185..bbd4ec6538 100644
+--- a/hw/arm/db2010-aac-lc.c
++++ b/hw/arm/db2010-aac-lc.c
+@@ -11,25 +11,30 @@
+ _Static_assert(sizeof(real_t) == sizeof(int32_t), "fixed-point AAC state");
+ 
+ bool db2010_aac_lc_decode(DB2010AacLc *state, const uint8_t *raw,
+-                          unsigned bytes, int16_t output[2048])
++                          unsigned bytes, unsigned source_rate,
++                          unsigned source_channels, int16_t output[2048])
+ {
+-    /* Native declared16000Hz stereo LC configuration; raw CPE input only.
+-     * Do not scan past data, guess another profile or conceal errors. */
+-    if (!bytes || (raw[0] >> 5) != ID_CPE) { return false; }
++    /* Native declared LC configuration; one raw SCE or CPE element, which
++     * encoders may precede with data/fill elements. The checks after decoding
++     * confirm it. Do not guess another profile or conceal errors. */
++    unsigned element = source_channels == 2 ? ID_CPE : ID_SCE;
++    unsigned index = db2010_aac_rate_index(source_rate);
++    unsigned first = bytes ? raw[0] >> 5 : ID_END;
++    if (!index || (first != element && first != ID_DSE && first != ID_FIL)) { return false; }
+     NeAACDecStruct *d = NeAACDecOpen();
+     if (!d) { return false; }
+-    uint8_t asc[] = {0x14, 0x10};
++    uint8_t asc[] = {0x10 | index >> 1, (index & 1) << 7 | source_channels << 3};
+     unsigned long rate = 0;
+     unsigned char channels = 0;
+     bool valid = NeAACDecInit2(d, asc, sizeof(asc), &rate, &channels) == 0 &&
+-                 rate == 16000 && channels == 2;
++                 rate == source_rate && channels == source_channels;
+     /* Keep every1024-frame access unit, including the priming unit. FAAD2's
+      * file frontend normally suppresses that first output; this native service
+      * owns source/sample timing rather than an MP4 gapless-trimming policy. */
+     d->frame = 1;
+     if (valid && state->primed) {
+         d->__r1 = state->rng[0]; d->__r2 = state->rng[1];
+-        for (unsigned ch = 0; ch < 2; ch++) {
++        for (unsigned ch = 0; ch < source_channels; ch++) {
+             d->window_shape_prev[ch] = state->window_shape[ch];
+             d->fb_intermed[ch] = faad_malloc(sizeof(state->overlap[ch]));
+             if (!d->fb_intermed[ch]) { valid = false; break; }
+@@ -38,16 +43,19 @@ bool db2010_aac_lc_decode(DB2010AacLc *state, const uint8_t *raw,
+     }
+     NeAACDecFrameInfo info = {0};
+     const int16_t *pcm = valid ? NeAACDecDecode(d, &info, (unsigned char *)raw, bytes) : NULL;
+-    valid = pcm && !info.error && info.samples == 2048 && info.bytesconsumed == bytes &&
+-            info.channels == 2 && info.samplerate == 16000 && info.object_type == LC &&
+-            d->fr_ch_ele == 1 && d->first_syn_ele == ID_CPE &&
+-            d->element_output_channels[0] == 2 && !d->pce_set && !d->drc->present &&
++    valid = pcm && !info.error && info.samples == 1024 * source_channels && info.bytesconsumed == bytes &&
++            info.channels == source_channels && info.samplerate == source_rate && info.object_type == LC &&
++            d->fr_ch_ele == 1 && d->first_syn_ele == element &&
++            d->element_output_channels[0] == source_channels && !d->pce_set && !d->drc->present &&
+             !d->downMatrix && !d->upMatrix;
+     if (valid) {
+-        memcpy(output, pcm, 2048 * sizeof(*output));
++        for (unsigned i = 0; i < 1024; i++) {
++            output[i * 2] = pcm[i * source_channels];
++            output[i * 2 + 1] = pcm[i * source_channels + source_channels - 1];
++        }
+         state->primed = true;
+         state->rng[0] = d->__r1; state->rng[1] = d->__r2;
+-        for (unsigned ch = 0; ch < 2; ch++) {
++        for (unsigned ch = 0; ch < source_channels; ch++) {
+             state->window_shape[ch] = d->window_shape_prev[ch];
+             memcpy(state->overlap[ch], d->fb_intermed[ch], sizeof(state->overlap[ch]));
+         }
+diff --git a/hw/arm/db2010-aac-lc.h b/hw/arm/db2010-aac-lc.h
+index 4119f74e75..66352396bc 100644
+--- a/hw/arm/db2010-aac-lc.h
++++ b/hw/arm/db2010-aac-lc.h
+@@ -12,9 +12,17 @@ typedef struct DB2010AacLc {
+     int32_t overlap[2][1024];
+ } DB2010AacLc;
+ 
+-/* Exact raw AAC-LC stereo16000Hz access units; one1024-frame result.
++/* MPEG-4 sampling frequency index;0 for rates this service does not model. */
++static inline unsigned db2010_aac_rate_index(unsigned rate)
++{
++    return rate == 48000 ? 3 : rate == 44100 ? 4 : rate == 32000 ? 5 : rate == 24000 ? 6 :
++           rate == 22050 ? 7 : rate == 16000 ? 8 : 0;
++}
++
++/* Raw AAC-LC access units; one1024-frame stereo result, mono is duplicated.
+  * A fresh upstream handle reconstructs transient allocations per call.
+  * Only successful calls commit overlap/window/PNS history. */
+ bool db2010_aac_lc_decode(DB2010AacLc *state, const uint8_t *raw,
+-                          unsigned bytes, int16_t output[2048]);
++                          unsigned bytes, unsigned source_rate,
++                          unsigned source_channels, int16_t output[2048]);
+ #endif
+diff --git a/hw/arm/db2010-audio-codec.c b/hw/arm/db2010-audio-codec.c
+index 8aebc90980..bc0b02633a 100644
+--- a/hw/arm/db2010-audio-codec.c
++++ b/hw/arm/db2010-audio-codec.c
+@@ -29,11 +29,13 @@ unsigned db2010_audio_frame_bytes(DB2010AudioRuntime *a)
+ 
+ static const char *aac_decode(DB2010AudioRuntime *a)
+ {
+-    if (a->source_rate != 16000 || a->source_channels != 2) {
++    unsigned index = db2010_aac_rate_index(a->source_rate), channels = a->source_channels;
++    if (!index || channels < 1 || channels > 2) {
+         return "dsp_peer_audio_source_format_unmodeled";
+     }
++    const uint8_t header[] = {0xff, 0xf1, 0x40 | index << 2, channels << 6};
+     if (a->eof && !a->input_bytes) {
+-        a->pcm_frames = db2010_audio_resample(&a->resampler, NULL, 0, a->pcm, true, 16000);
++        a->pcm_frames = db2010_audio_resample(&a->resampler, NULL, 0, a->pcm, true, a->source_rate);
+         return NULL;
+     }
+     if (a->input_bytes < 8) { return NULL; }
+@@ -41,7 +43,7 @@ static const char *aac_decode(DB2010AudioRuntime *a)
+     unsigned bytes = (b[4] << 5) | (b[5] >> 3);
+     /* Original4488E864 length/sequence packing, not standard ADTS.
+      * One zero alignment byte belongs to this individual native access unit. */
+-    if (memcmp(b, "\xff\xf1\x60\x80", 4) || bytes < 9 || bytes > sizeof(a->input) ||
++    if (memcmp(b, header, sizeof(header)) || bytes < 9 || bytes > sizeof(a->input) ||
+         (b[5] & 7) != 7 || b[7]) {
+         return "dsp_peer_aac_source_header_unmodeled";
+     }
+@@ -52,10 +54,10 @@ static const char *aac_decode(DB2010AudioRuntime *a)
+     if (a->input_bytes < padded) { return NULL; }
+     if ((bytes & 1) && b[bytes]) { return "dsp_peer_aac_alignment_unmodeled"; }
+     int16_t pcm[2048];
+-    if (!db2010_aac_lc_decode(&a->aac, b + 8, bytes - 8, pcm)) {
++    if (!db2010_aac_lc_decode(&a->aac, b + 8, bytes - 8, a->source_rate, channels, pcm)) {
+         return "dsp_peer_aac_decode_unmodeled";
+     }
+-    a->pcm_frames = db2010_audio_resample(&a->resampler, pcm, 1024, a->pcm, false, 16000);
++    a->pcm_frames = db2010_audio_resample(&a->resampler, pcm, 1024, a->pcm, false, a->source_rate);
+     a->frames_decoded++;
+     a->input_bytes -= padded;
+     memmove(a->input, a->input + padded, a->input_bytes);
+@@ -99,6 +101,12 @@ const char *db2010_audio_decode(DB2010AudioRuntime *a)
+     mp3dec_t decoder = a->decoder;
+     int16_t pcm[MINIMP3_MAX_SAMPLES_PER_FRAME] = {0};
+     int frames = mp3dec_decode_frame(&decoder, b, bytes, pcm, &info);
++    if (!frames && info.frame_bytes == bytes && decoder.header[0]) {
++        /* Valid frame whose reservoir precedes this stream (native resume from
++         * the middle of a file). minimp3 resets header[0] on corrupt data. */
++        frames = hdr_frame_samples(b);
++        memset(pcm, 0, sizeof(pcm));
++    }
+     if (frames != hdr_frame_samples(b) || info.frame_bytes != bytes ||
+         info.frame_offset || info.hz != rate || info.channels != channels ||
+         info.layer != 3 || info.bitrate_kbps != hdr_bitrate_kbps(b)) {
+diff --git a/hw/arm/db2010-audio-output.c b/hw/arm/db2010-audio-output.c
+index 4820a0ef08..ea7ef3f334 100644
+--- a/hw/arm/db2010-audio-output.c
++++ b/hw/arm/db2010-audio-output.c
+@@ -7,6 +7,8 @@
+ #include "exec/icount.h"
+ #include "db2010-audio-output.h"
+ 
++#define AUDIO_CATCH_UP_US 200000
++
+ typedef struct AudioPacket {
+     unsigned length, offset, frames;
+     uint8_t bytes[4096 + 4 + 3840];
+@@ -85,8 +87,10 @@ static void output_packet(void *opaque, const int16_t *pcm, unsigned frames,
+     /* Aligned icount may repay seconds of old CPU lag through idle warps.
+      * Audio must still run at its sample rate. Bound host production to1x,
+      * independently of backend presence/readiness; never wait for a consumer.
+-     * Late production rebases this presentation-only deadline so no catch-up
+-     * debt is carried into the next block. Guest clocks/timestamps are intact.
++     * The deadline advances by exactly one packet, so a late packet is repaid
++     * by the next ones: rebasing it on every wakeup lost 1-2ms per block and
++     * starved the player. At most AUDIO_CATCH_UP_US is repaid after a stall,
++     * less than the player's queue. Guest clocks/timestamps are intact.
+      * One wait is at most the preceding packet's20ms. Unpaced research stays
+      * unpaced, and this disposable host deadline never enters a checkpoint. */
+     if (icount_align_enabled()) {
+@@ -96,8 +100,9 @@ static void output_packet(void *opaque, const int16_t *pcm, unsigned frames,
+             o->waited_us += o->next_host_us - now;
+             g_usleep(o->next_host_us - now);
+         }
+-        o->next_host_us = g_get_monotonic_time() +
+-            ((uint64_t)frames * 1000000 + 47999) / 48000;
++        /* No deadline yet means that this packet starts the clock. */
++        o->next_host_us = (o->next_host_us ? MAX(o->next_host_us, now - AUDIO_CATCH_UP_US) : now) +
++            (int64_t)frames * 1000000 / 48000;
+         o->paced_packets++;
+     }
+     if (!qemu_chr_fe_backend_open(&o->chr)) { return; }
+diff --git a/hw/arm/db2010-bus-wiring.c b/hw/arm/db2010-bus-wiring.c
+index 58e80e0d92..7d8b7b4983 100644
+--- a/hw/arm/db2010-bus-wiring.c
++++ b/hw/arm/db2010-bus-wiring.c
+@@ -155,7 +155,7 @@ void db2010_register_owners(DB2010MachineState *s)
+         add_owner(s, "absent-bank", map, db2010_absent_access, s->absent, 2);
+     }
+     if (s->has_nor) {
+-        const DB2010RegMap *map = db2010_nor_map();
++        const DB2010RegMap *map = db2010_nor_map(s->nor->uniform64);
+         add_owner(s, "nor", map, db2010_nor_bus_access, s->nor, 3);
+         db2010_bus_owner(&s->bus, map->claims[0].address, 1)->prepare_native = db2010_nor_prepare;
+     }
+@@ -188,8 +188,38 @@ void db2010_register_owners(DB2010MachineState *s)
+         const DB2010RegMap *map = db2010_power_map();
+         add_owner(s, "power-hold", map, db2010_power_access, s->power, 15);
+     }
++    if (s->bank->mstick.present) {
++        static const DB2010RegisterSpec stick = {.address = 0xfc010000, .span = 4096,
++            .widths = DB_WIDTH8 | DB_WIDTH16 | DB_WIDTH32, .alignment = 1, .readable = true, .writable = true};
++        const char *fault = db2010_bus_add(&s->bus, "memorystick", &stick, 1, dbms_access, &s->bank->mstick, 3);
++        if (fault) { error_report("db2010: MemoryStick: %s", fault); exit(EXIT_FAILURE); }
++    }
++    if (w810_edsp_enabled()) {
++        static const DB2010RegisterSpec edsp[] = {
++            {.address=0x50000000, .span=4096, .widths=DB_WIDTH8|DB_WIDTH16|DB_WIDTH32, .alignment=1, .readable=true, .writable=true},
++            {.address=0x5020e000, .span=4096, .widths=DB_WIDTH8|DB_WIDTH16|DB_WIDTH32, .alignment=1, .readable=true, .writable=true},
++            {.address=0x50250000, .span=4096, .widths=DB_WIDTH8|DB_WIDTH16|DB_WIDTH32, .alignment=1, .readable=true, .writable=true},
++            {.address=0x50280000, .span=4096, .widths=DB_WIDTH8|DB_WIDTH16|DB_WIDTH32, .alignment=1, .readable=true, .writable=true},
++            {.address=0x502c0000, .span=4096, .widths=DB_WIDTH8|DB_WIDTH16|DB_WIDTH32, .alignment=1, .readable=true, .writable=true}};
++        const char *fault = db2010_bus_add(&s->bus, "w810-edsp", edsp, 5, w810_edsp_access, s, 19);
++        if (fault) { error_report("db2010: eDSP: %s", fault); exit(EXIT_FAILURE); }
++    }
++    if (s->w810_kgen4_trace || w810_kg3_enabled()) {
++        static const DB2010RegisterSpec claims[] = {{.address=0xf9030000,
++            .span=4096, .widths=DB_WIDTH32, .alignment=4, .readable=true, .writable=true}};
++        const char *fault = db2010_bus_add(&s->bus, "w810-kgen4-trace", claims, 1,
++            s->w810_kgen4_trace ? w810_kgen4_trace_access :
++            getenv("W810_KG3_MODE") ? (strcmp(getenv("W810_KG3_MODE"), "probe") ?
++                w810_kgen4_engine_access : w810_kgen4_probe_access) :
++            getenv("W810_KG3_ENGINE") ? w810_kgen4_engine_access :
++            w810_kgen4_probe_access, s, 18);
++        if (fault) { error_report("db2010: KGEN4 trace: %s", fault); exit(EXIT_FAILURE); }
++    }
+     for (unsigned i = 0; i < s->bank->registers->len; i++) {
+         DB2010Register *r = g_ptr_array_index(s->bank->registers, i);
++        if (s->bank->mstick.present && r->address >> 12 == 0xfc010) { continue; }
++        if ((s->w810_kgen4_trace || w810_kg3_enabled()) &&
++            r->address >= 0xf9030000 && r->address < 0xf9031000) { continue; }
+         if (s->has_f500_control && r->address == dbfc_map()->claims[0].address) { continue; }
+         const DB2010RegMap *map = dbreg_map(r);
+         if (dbsys_register(r->address)) {
+diff --git a/hw/arm/db2010-checkpoint-fields.inc b/hw/arm/db2010-checkpoint-fields.inc
+index 1f8bb53ff1..2457d96d17 100644
+--- a/hw/arm/db2010-checkpoint-fields.inc
++++ b/hw/arm/db2010-checkpoint-fields.inc
+@@ -172,6 +172,7 @@ static void cp_DB2010Panel(Checkpoint *c, DB2010Panel *v)
+         CP_U8(v->pixel_known[i0]);
+     }
+     CP_U32(v->known_pixels);
++    /* W810 panel runtime is experimental; its checkpoint profile is not exposed. */
+ }
+ 
+ static void cp_DB2010FaMailbox(Checkpoint *c, DB2010FaMailbox *v)
+@@ -183,6 +184,7 @@ static void cp_DB2010FaMailbox(Checkpoint *c, DB2010FaMailbox *v)
+     CP_U32(v->busy);
+     CP_U32(v->payload_words);
+     CP_U64(v->submissions);
++    if (v->w810_control2) { CP_BOOL(v->control2_latched); }
+ }
+ 
+ static void cp_DB2010DspPeerRuntime(Checkpoint *c, DB2010DspPeerRuntime *v)
+diff --git a/hw/arm/db2010-checkpoint.c b/hw/arm/db2010-checkpoint.c
+index f3ac048b25..86300a7467 100644
+--- a/hw/arm/db2010-checkpoint.c
++++ b/hw/arm/db2010-checkpoint.c
+@@ -193,6 +193,8 @@ static bool cp_fa(Checkpoint *c, DB2010FaTransfer *f)
+ 
+ static bool cp_machine(Checkpoint *c, DB2010MachineState *s)
+ {
++    /* Research-only fixture cannot be checkpointed/resumed as a normal phone. */
++    if (s->w810_kgen4_trace) { return false; }
+     if (!cp_equal32(c, 0x44424350)) { return false; }
+     c->version = CHECKPOINT_VERSION;
+     CP_U32(c->version);
+@@ -310,10 +312,11 @@ static bool cp_machine(Checkpoint *c, DB2010MachineState *s)
+         bool romd = memory_region_is_romd(n->mr);
+         CP_BOOL(romd);
+         if (c->load) { memory_region_rom_device_set_romd(n->mr, romd); }
+-        for (unsigned i = 0; i < 259; i++) { CP_BOOL(n->locked[i]); CP_BOOL(n->down[i]); }
++        for (unsigned i = 0; i < (n->uniform64 ? 512 : 259); i++) { CP_BOOL(n->locked[i]); CP_BOOL(n->down[i]); }
+         CP_U16(n->rcr); CP_U64(n->commands); CP_U64(n->operations);
+         CP_U64(n->overlay_reads); CP_U64(n->overlay_bytes);
+-        for (unsigned i = 0; i < 16; i++) { cp_DB2010NorPart(c, &n->part[i]); }
++        for (unsigned i = 0; i < n->size / 0x200000; i++) { cp_DB2010NorPart(c, &n->part[i]); }
++        if (c->load) { db2010_nor_sync_views(n); }
+     }
+     if (s->has_nand && !cp_nand(c, s->nand)) { return false; }
+     return !c->invalid && !qemu_file_get_error(c->file);
+diff --git a/hw/arm/db2010-components.h b/hw/arm/db2010-components.h
+index 94b9a7fb23..25e023c754 100644
+--- a/hw/arm/db2010-components.h
++++ b/hw/arm/db2010-components.h
+@@ -3,6 +3,7 @@
+ #define DB2010_COMPONENTS_H
+ #include "db2010-links.h"
+ #include "db2010-keypad.h"
++#include "db2010-mstick.h"
+ #include "db2010-bus.h"
+ #include "db2010-timer.h"
+ typedef struct DB2010F500Control DB2010F500Control;
+@@ -43,6 +44,7 @@ typedef struct DB2010Power {
+     uint32_t initial_power;
+     uint32_t power_mask;
+     bool allow_startup_release;
++    bool w810_startup_release;
+     unsigned startup_releases;
+ } DB2010Power;
+ typedef struct DB2010Startup {
+@@ -56,6 +58,7 @@ typedef struct DB2010Uart {
+     uint64_t uart_bytes[4];
+     bool bluetooth_enabled, bluetooth_error_peer, bluetooth_rx_timeout;
+     uint16_t bluetooth_mask;
++    bool bluetooth_edge; /* разовое (edge) событие готовности */
+     uint8_t bluetooth_tx_pos, bluetooth_rx_pos, bluetooth_command;
+     uint8_t bluetooth_ack_level; /* Configuration, not runtime state. */
+     uint16_t bluetooth_opcode;
+@@ -69,6 +72,7 @@ typedef struct DB2010Uart {
+     uint16_t data_presence_events;
+     uint64_t data_cable_transitions;
+     bool data_enabled, data_mode_known, data_timeout, data_autobaud;
++    bool w810_data_mode;
+     uint16_t data_mode, data_mask, data_head, data_count;
+     uint8_t data_rx[256], data_training;
+     uint64_t data_rx_bytes, data_received, data_autobauds;
+@@ -97,6 +101,7 @@ typedef struct DB2010RegisterBank {
+     bool has_serial, data_uart_flow;
+     uint32_t serial_levels;
+     bool has_memorystick_slot;
++    DB2010Mstick mstick;
+     bool has_f500;
+     uint64_t f500_commands;
+     DB2010Timer *timer;
+@@ -177,7 +182,7 @@ void display_dma_advance(DB2010Display *s);
+ const DB2010RegMap *db2010_controller_map(void);
+ const DB2010RegMap *db2010_region_map(void);
+ const DB2010RegMap *db2010_absent_map(void);
+-const DB2010RegMap *db2010_nor_map(void);
++const DB2010RegMap *db2010_nor_map(bool wide);
+ const DB2010RegMap *db2010_power_map(void);
+ const DB2010RegMap *db2010_startup_map(void);
+ const DB2010RegMap *db2010_uart_map(void);
+diff --git a/hw/arm/db2010-config.c b/hw/arm/db2010-config.c
+index 053caee78f..739fd32a35 100644
+--- a/hw/arm/db2010-config.c
++++ b/hw/arm/db2010-config.c
+@@ -113,7 +113,7 @@ void load_register_contracts(DB2010MachineState *s, QDict *state)
+                 error_report("db2010: F500 low-byte alias requires its exact halfword owner");
+                 exit(EXIT_FAILURE);
+             }
+-            if (r->rtc_halfword_alias && (r->address != 0xf9050054 || r->width != 1)) {
++            if (r->rtc_halfword_alias && ((r->address != 0xf9050054 && r->address != 0xf905005c) || r->width != 1)) {
+                 error_report("db2010: RTC halfword alias is scoped to the byte marker");
+                 exit(EXIT_FAILURE);
+             }
+@@ -280,8 +280,8 @@ void load_state(DB2010MachineState *s)
+     QDict *timebase = qobject_to(QDict, qdict_get(state, "timebase"));
+     if (!timebase || qdict_size(timebase) != 2 ||
+         g_strcmp0(qdict_get_try_str(timebase, "profile"), "qemu-virtual-v1") ||
+-        input_uint(timebase, "icount_shift", 10) != 6) {
+-        error_report("db2010: requires qemu-virtual-v1 / icount shift6; archived instruction clocks require their frozen runner and QEMU source bundle");
++        input_uint(timebase, "icount_shift", 6) < 2) {
++        error_report("db2010: requires qemu-virtual-v1 / icount shift2..6; archived instruction clocks require their frozen runner and QEMU source bundle");
+         exit(EXIT_FAILURE);
+     }
+     s->instruction_limited = qdict_haskey(state, "instruction_limit");
+@@ -301,15 +301,20 @@ void load_state(DB2010MachineState *s)
+     if (qdict_haskey(state, "dtcm_reset_record")) {
+         QDict *record = qobject_to(QDict, qdict_get(state, "dtcm_reset_record"));
+         const char *profile = record ? qdict_get_try_str(record, "profile") : NULL;
++        bool w810_record = profile && !strcmp(profile, "cold-zero-w810-reset-record");
++        bool r4ea031 = profile && !strcmp(profile, "cold-zero-w810-r4ea031-reset-record");
++        w810_record |= r4ea031;
++        uint32_t offset = r4ea031 ? 0xffcc : w810_record ? 0xff48 : 0x604;
+         if (!record || qdict_size(record) != 4 || !profile ||
+-            strcmp(profile, "cold-zero-reset-record") ||
+-            input_uint(record, "address", UINT32_MAX) != 0x42000604 ||
++            (!w810_record && strcmp(profile, "cold-zero-reset-record")) ||
++            input_uint(record, "address", UINT32_MAX) != 0x42000000 + offset ||
+             input_uint(record, "size", UINT32_MAX) != 28 ||
+             input_uint(record, "fill", 255) != 0) {
+             error_report("db2010: unsupported DTCM reset-record cold input");
+             exit(EXIT_FAILURE);
+         }
+         s->cold_zero_reset_record = true;
++        s->dtcm_reset_offset = offset;
+     }
+     if (qdict_haskey(state, "f500_control")) {
+         QDict *fc = qobject_to(QDict, qdict_get(state, "f500_control"));
+@@ -362,9 +367,10 @@ void load_state(DB2010MachineState *s)
+     if (qdict_haskey(state, "fa_mailbox_tx")) {
+         QDict *m = qobject_to(QDict, qdict_get(state, "fa_mailbox_tx"));
+         const char *profile = m ? qdict_get_try_str(m, "profile") : NULL;
+-        if (!m || qdict_size(m) != 1 || !profile || strcmp(profile, "outbound-single-slot")) {
++        if (!m || qdict_size(m) != 1 || !profile || (strcmp(profile, "outbound-single-slot") && strcmp(profile, "outbound-single-slot-w810-control2"))) {
+             error_report("db2010: unsupported FA mailbox profile"); exit(EXIT_FAILURE);
+         }
++        s->fa->fa_mailbox.w810_control2 = !strcmp(profile, "outbound-single-slot-w810-control2");
+         s->fa->has_fa_mailbox = true; declare_mmio_page(s, 0xfa040000);
+     }
+     if (qdict_haskey(state, "fa_transfer")) {
+@@ -420,6 +426,46 @@ void load_state(DB2010MachineState *s)
+         }
+         s->synthetic_sha = true;
+     }
++    if (qdict_haskey(state, "w810_kgen4_trace")) {
++        QDict *trace = qobject_to(QDict, qdict_get(state, "w810_kgen4_trace"));
++        const char *profile = trace ? qdict_get_try_str(trace, "profile") : NULL;
++        if (!trace || qdict_size(trace) != 1 ||
++            g_strcmp0(profile, "isolated-input-fifo-stop-before-transform") ||
++            !s->research_guards || !s->instruction_limited || s->limit > 100000 ||
++            (s->entry != 0x451c8a18 && s->entry != 0x451c8a20) ||
++            (s->cpsr & 0x3f) != 0x33 ||
++            qdict_haskey(state, "synthetic_kgen") || qdict_haskey(state, "synthetic_sha") ||
++            qdict_haskey(state, "synthetic_etx") || qdict_haskey(state, "checkpoint_model_identity")) {
++            error_report("db2010: KGEN4 trace requires isolated native component, no synthetic crypto"); exit(EXIT_FAILURE);
++        }
++        /* Only the original MAIN seed at its normal address, no FS/GDFS,
++         * additional executable ROM or cold-boot profile. */
++        QList *list = qobject_to(QList, qdict_get(state, "regions"));
++        if (!list || qlist_size(list) != 4) {
++            error_report("db2010: KGEN4 isolated memory layout required"); exit(EXIT_FAILURE);
++        }
++        uint32_t bases[] = {0x44000000, 0x4c000000, 0xf3000000, 0xf6000000};
++        unsigned index = 0;
++        QListEntry *item;
++        QLIST_FOREACH_ENTRY(list, item) {
++            QDict *reg = qobject_to(QDict, qlist_entry_obj(item));
++            QList *seeds = reg ? qobject_to(QList, qdict_get(reg, "seeds")) : NULL;
++            if (!reg || !seeds || input_uint(reg, "address", UINT32_MAX) != bases[index] ||
++                (index == 0 && qlist_size(seeds) != 1) ||
++                (index > 1 && qlist_size(seeds) != 0)) {
++                error_report("db2010: KGEN4 trace prohibits extra seeds/regions"); exit(EXIT_FAILURE);
++            }
++            if (index == 0) {
++                QDict *first = qobject_to(QDict, qlist_entry_obj(qlist_first(seeds)));
++                if (!first || input_uint(first, "address", UINT32_MAX) != 0x44140000) {
++                    error_report("db2010: KGEN4 MAIN seed address differs"); exit(EXIT_FAILURE);
++                }
++            }
++            index++;
++        }
++        s->w810_kgen4_trace = true;
++        declare_mmio_page(s, 0xf9030000);
++    }
+     if (qdict_haskey(state, "synthetic_kgen")) {
+         QDict *kgen = qobject_to(QDict, qdict_get(state, "synthetic_kgen"));
+         const char *profile = kgen ? qdict_get_try_str(kgen, "profile") : NULL;
+@@ -431,6 +477,14 @@ void load_state(DB2010MachineState *s)
+         s->synthetic_kgen = true;
+         s->kgen_final = !strcmp(profile, "sha1-le92-init-update-final-8040");
+     }
++    if (w810_edsp_enabled()) {
++        declare_mmio_page(s, 0x50000000);
++        declare_mmio_page(s, 0x5020e000);
++        declare_mmio_page(s, 0x50250000);
++        declare_mmio_page(s, 0x50280000);
++        declare_mmio_page(s, 0x502c0000);
++    }
++    if (w810_kg3_enabled() && !s->w810_kgen4_trace) { declare_mmio_page(s, 0xf9030000); }
+     if (qdict_haskey(state, "nand")) {
+         QDict *nand = qobject_to(QDict, qdict_get(state, "nand"));
+         const char *profile = nand ? qdict_get_try_str(nand, "profile") : NULL;
+@@ -535,7 +589,7 @@ void load_state(DB2010MachineState *s)
+     if (qdict_haskey(state, "i2c_controller")) {
+         QDict *i2c = qobject_to(QDict, qdict_get(state, "i2c_controller"));
+         const char *profile = i2c ? qdict_get_try_str(i2c, "profile") : NULL;
+-        bool register_reads = profile && !strcmp(profile, "vincenne2-startup-register-reads");
++        bool register_reads = profile && (!strcmp(profile, "vincenne2-startup-register-reads") || !strcmp(profile, "w810-writable-startup"));
+         if (!i2c || qdict_size(i2c) != (register_reads ? 7 + qdict_haskey(i2c, "post_startup") + qdict_haskey(i2c, "post_startup_repeat_from") + qdict_haskey(i2c, "post_startup_writes") + qdict_haskey(i2c, "post_startup_reads") + qdict_haskey(i2c, "polled_startup_adc") + qdict_haskey(i2c, "sampled_battery_adc") + qdict_haskey(i2c, "audio_write_latches") + qdict_haskey(i2c, "control45_write_latch") + qdict_haskey(i2c, "control_b1_write_latch") + qdict_haskey(i2c, "control36_37_write_latches") + qdict_haskey(i2c, "vibrator_write_latch") : profile && !strcmp(profile, "marita-polled-byte-power-status-inputs") ? 6 : 5) || !profile ||
+             (strcmp(profile, "marita-polled-byte") &&
+              strcmp(profile, "marita-polled-byte-async-init-capture") &&
+@@ -650,9 +704,9 @@ void load_state(DB2010MachineState *s)
+         s->i2c->pmic->config.complete_power_init = s->i2c->pmic->config.read_power_status ||
+             !strcmp(profile, "marita-polled-byte-power-init-sequence");
+         s->i2c->pmic->config.capture_async_power = s->i2c->pmic->config.complete_power_init ||
+-            !strcmp(profile, "marita-polled-byte-async-power-startup");
++            !strcmp(profile, "marita-polled-byte-async-power-startup") || !strcmp(profile, "w810-writable-startup");
+         s->i2c->config.complete_async_init = s->i2c->pmic->config.capture_async_power ||
+-            !strcmp(profile, "marita-polled-byte-async-init-completion");
++            !strcmp(profile, "marita-polled-byte-async-init-completion") || !strcmp(profile, "w810-writable-startup");
+         if (register_reads && qdict_haskey(i2c, "post_startup")) {
+             QList *ops = qobject_to(QList, qdict_get(i2c, "post_startup"));
+             if (!ops || !qlist_size(ops) || qlist_size(ops) > 32) {
+@@ -847,7 +901,10 @@ void load_state(DB2010MachineState *s)
+     if (qdict_haskey(state, "memorystick_slot")) {
+         QDict *slot = qobject_to(QDict, qdict_get(state, "memorystick_slot"));
+         const char *profile = slot ? qdict_get_try_str(slot, "profile") : NULL;
+-        if (!slot || qdict_size(slot) != 1 || !profile || strcmp(profile, "gpio42-empty-slot")) {
++        if (slot && qdict_size(slot) == 3 && !g_strcmp0(profile, "pro-card") && qdict_get_try_str(slot, "image")) {
++            dbms_open(&s->bank->mstick, qdict_get_try_str(slot, "image"), input_uint(slot, "size_mb", 2048));
++            declare_mmio_page(s, 0xfc010000);
++        } else if (!slot || qdict_size(slot) != 1 || !profile || strcmp(profile, "gpio42-empty-slot")) {
+             error_report("db2010: unsupported MemoryStick slot profile"); exit(EXIT_FAILURE);
+         }
+         s->bank->has_memorystick_slot = true;
+@@ -880,12 +937,12 @@ void load_state(DB2010MachineState *s)
+             g_strcmp0(qdict_get_try_str(bt, "profile"), "uart3-h4-init-failure") ||
+             (!peer || (strcmp(peer, "silent") && strcmp(peer, "command-error-03") &&
+                        strcmp(peer, "baud-ack-errors") && strcmp(peer, "setup-ack-errors") &&
+-                       strcmp(peer, "init-ack-errors") && strcmp(peer, "zero-capacity-errors")))) {
++                       strcmp(peer, "init-ack-errors") && strcmp(peer, "zero-capacity-errors") && strcmp(peer, "w810-init-ok")))) {
+             error_report("db2010: unsupported Bluetooth transport profile"); exit(EXIT_FAILURE);
+         }
+         s->uart_port->bluetooth_enabled = true;
+         s->uart_port->bluetooth_error_peer = strcmp(peer, "silent") != 0;
+-        s->uart_port->bluetooth_ack_level = !strcmp(peer, "zero-capacity-errors") ? 4 :
++        s->uart_port->bluetooth_ack_level = !strcmp(peer, "w810-init-ok") ? 5 : !strcmp(peer, "zero-capacity-errors") ? 4 :
+             !strcmp(peer, "init-ack-errors") ? 3 :
+             !strcmp(peer, "setup-ack-errors") ? 2 : !strcmp(peer, "baud-ack-errors") ? 1 : 0;
+         s->timer->config.bluetooth_route = true;
+@@ -893,20 +950,24 @@ void load_state(DB2010MachineState *s)
+     if (qdict_haskey(state, "simif")) {
+         QDict *sim=qobject_to(QDict,qdict_get(state,"simif"));
+         if (!sim || qdict_size(sim)!=2 ||
+-            g_strcmp0(qdict_get_try_str(sim,"profile"),"pmb7850-gsm-stub-native-simif")) {
++            (g_strcmp0(qdict_get_try_str(sim,"profile"),"pmb7850-gsm-stub-native-simif") &&
++             g_strcmp0(qdict_get_try_str(sim,"profile"),"pmb7850-no-card-native-simif"))) {
+             error_report("db2010: unsupported SIMIF profile"); exit(EXIT_FAILURE);
+         }
+         s->simif->byte_ns=input_uint(sim,"byte_ns",1000000000);
+         if (!s->simif->byte_ns) { error_report("db2010: SIMIF byte latency required"); exit(EXIT_FAILURE); }
++        s->simif->no_card = !g_strcmp0(qdict_get_try_str(sim,"profile"),"pmb7850-no-card-native-simif");
+         s->has_simif=true; declare_mmio_page(s,0xf9060000);
+     }
+     if (qdict_haskey(state, "keypad")) {
+         QDict *k = qobject_to(QDict, qdict_get(state, "keypad"));
+         if (!k || qdict_size(k) != 1 ||
+-            g_strcmp0(qdict_get_try_str(k, "profile"), "w800-front-ideal-contacts")) {
++            (g_strcmp0(qdict_get_try_str(k, "profile"), "w800-front-ideal-contacts") &&
++             g_strcmp0(qdict_get_try_str(k, "profile"), "w810-control-ideal-contacts"))) {
+             error_report("db2010: unsupported keypad profile"); exit(EXIT_FAILURE);
+         }
+         s->has_keypad = true;
++        s->keypad->w810_control = !g_strcmp0(qdict_get_try_str(k, "profile"), "w810-control-ideal-contacts");
+         declare_mmio_page(s, 0xfb010000);
+     }
+     if (qdict_haskey(state, "timer_irq")) {
+@@ -1068,6 +1129,21 @@ void load_state(DB2010MachineState *s)
+         r->initial = g_memdup2(memory_region_get_ram_ptr(r->mr), r->size);
+         r->initial_known = g_memdup2(r->known, r->size);
+     }
++    if (qdict_get_try_bool(state, "xram_mirror_16m", false)) {
++        /* Experimental W810 RAM-size probe alias, not additional physical RAM. */
++        DB2010Region *target = find_region(s, 0x4c000000, 0x1000000);
++        if (!target || target->size != 0x1000000 || target->readonly ||
++            find_region(s, 0x4d000000, 1)) {
++            error_report("db2010: unsupported W810 RAM mirror"); exit(EXIT_FAILURE);
++        }
++        DB2010Region *alias = g_new0(DB2010Region, 1);
++        alias->base = 0x4d000000; alias->size = 0x1000000;
++        alias->active = true; alias->mirror = true;
++        alias->mr = &alias->storage; alias->known = target->known;
++        memory_region_init_alias(alias->mr, OBJECT(s), "w810.xram-mirror", target->mr, 0, alias->size);
++        memory_region_add_subregion(get_system_memory(), alias->base, alias->mr);
++        g_ptr_array_add(s->regions, alias);
++    }
+     if (qdict_haskey(state, "registers")) {
+         QList *registers = qobject_to(QList, qdict_get(state, "registers"));
+         QListEntry *reg;
+@@ -1196,6 +1272,15 @@ void load_state(DB2010MachineState *s)
+         s->startup->startup_status_initial = initial; s->has_startup_status = true;
+         declare_mmio_page(s, 0xf905005c);
+     }
++    if (s->cold_zero_reset_record && s->dtcm_reset_offset >= 0xff48 &&
++        !(s->has_nor && s->nor->uniform64)) {
++        error_report("db2010: W810 reset record requires 64 MiB NOR profile"); exit(EXIT_FAILURE);
++    }
++    s->uart_port->w810_data_mode = s->has_nor && s->nor->uniform64;
++    s->power->w810_startup_release = s->has_nor && s->nor->uniform64;
++    s->i2c->pmic->config.w810_polled_startup = s->has_nor && s->nor->uniform64;
++    s->timer->config.w810_pending_clear = s->has_nor && s->nor->uniform64;
++    s->display->pdi.config.w810_cold_latches = s->has_nor && s->nor->uniform64;
+     load_register_contracts(s, state);
+     if (s->has_nor && !s->nor->mr) {
+         error_report("db2010: NOR configuration lacks its prepared array region");
+diff --git a/hw/arm/db2010-cpu.c b/hw/arm/db2010-cpu.c
+index dcb413a29c..09d2bd41db 100644
+--- a/hw/arm/db2010-cpu.c
++++ b/hw/arm/db2010-cpu.c
+@@ -12,10 +12,22 @@ void db2010_runtime_observe(DB2010MachineState *s)
+     }
+ }
+ 
++static bool w810_pc_trace_hit(uint32_t pc)
++{
++    static int lo = -1, hi = -1;
++    if (lo < 0) {
++        const char *l = getenv("W810_PC_LO"), *h = getenv("W810_PC_HI");
++        lo = l ? (int)strtoul(l, NULL, 0) : 0;
++        hi = h ? (int)strtoul(h, NULL, 0) : -1;
++    }
++    return hi >= lo && pc >= (uint32_t)lo && pc <= (uint32_t)hi;
++}
++
+ bool db2010_cpu_instruction_needed(void *opaque, uint32_t pc,
+                                   uint32_t insn, bool thumb)
+ {
+     DB2010MachineState *s = opaque;
++    if (w810_pc_trace_hit(pc)) { return true; }
+     return (s->synthetic_etx && pc == 0xffff0ddc) ||
+         (s->synthetic_kgen && (pc == 0xffff12a2 || pc == 0xffff12be ||
+                                (s->kgen_final && pc == 0xffff12c2))) ||
+@@ -30,12 +42,21 @@ void db2010_cpu_instruction(void *opaque, CPUARMState *env,
+     DB2010MachineState *s = opaque;
+     uint32_t pc = env->regs[15];
+     db2010_runtime_observe(s);
++    if (w810_pc_trace_hit(pc)) {
++        error_report("W810_PC %#x r0=%#x r1=%#x r2=%#x r3=%#x r4=%#x r5=%#x "
++                     "r6=%#x r7=%#x lr=%#x sp=%#x",
++                     pc, (unsigned)env->regs[0], (unsigned)env->regs[1],
++                     (unsigned)env->regs[2], (unsigned)env->regs[3],
++                     (unsigned)env->regs[4], (unsigned)env->regs[5],
++                     (unsigned)env->regs[6], (unsigned)env->regs[7],
++                     (unsigned)env->regs[14], (unsigned)env->regs[13]);
++    }
+     db2010_cpu_service(s, env, pc, size);
+     db2010_cpu_control(s, env, pc, size, insn);
+     if (s->has_nor && s->nor->probes &&
+         (pc == 0x4c002c32 || pc == 0x4c002c3a)) {
+         uint32_t address = env->regs[pc == 0x4c002c32 ? 2 : 5];
+-        if (address >= DBNOR_BASE && (uint64_t)address < (uint64_t)DBNOR_BASE + DBNOR_SIZE) {
++        if (address >= DBNOR_BASE && (uint64_t)address < (uint64_t)DBNOR_BASE + s->nor->size) {
+             DB2010Access a = {.address = address, .size = 1};
+             db2010_nor_prepare(s->nor, &a);
+         }
+@@ -113,6 +134,14 @@ void db2010_cpu_wfi(void *opaque, CPUARMState *env, unsigned size)
+ void db2010_cpu_service(DB2010MachineState *s, CPUARMState *env,
+                         uint32_t pc, unsigned size)
+ {
++    {
++        static int trace = -1;
++        if (trace < 0) { trace = getenv("W810_ROM_TRACE") != NULL; }
++        if (trace && pc >= 0xff800000) {
++            db2010_rom_trace(s, env, pc, size);
++            return;
++        }
++    }
+     if (s->synthetic_etx && pc == 0xffff0ddc) { synthetic_etx(s, env, pc, size); }
+     if (s->synthetic_kgen && (pc == 0xffff12a2 || pc == 0xffff12be ||
+                               (s->kgen_final && pc == 0xffff12c2))) {
+diff --git a/hw/arm/db2010-display.c b/hw/arm/db2010-display.c
+index 9e21ee4081..1877723108 100644
+--- a/hw/arm/db2010-display.c
++++ b/hw/arm/db2010-display.c
+@@ -4,6 +4,17 @@
+ #include "qobject/qdict.h"
+ #include "qobject/qlist.h"
+ 
++static void append_hex(GString *text, const uint8_t *bytes, size_t count)
++{
++    static const char digits[] = "0123456789abcdef";
++    size_t at = text->len;
++    g_string_set_size(text, at + count * 2);
++    for (size_t i = 0; i < count; i++) {
++        text->str[at + i * 2] = digits[bytes[i] >> 4];
++        text->str[at + i * 2 + 1] = digits[bytes[i] & 15];
++    }
++}
++
+ static void capture_transfer(DB2010Display *s, QDict *event)
+ {
+     s->pdi_capture_count++;
+@@ -23,13 +34,31 @@ const char *db2010_display_access(void *opaque, DB2010Access *a)
+     if (s->dma->config.display_partial && preview.state.transfers != s->pdi.state.transfers) {
+         DB2010Panel panel = *s->panel;
+         fault = dbpanel_packet(&panel, &preview);
+-        if (fault) { return fault; }
++        if (fault) {
++            if (preview.config.w810_cold_latches) {
++                fprintf(stderr, "W810 PDI rejected %s PC=%08x packet:", fault, a->pc);
++                for (unsigned i=0;i<preview.state.packet_size;i++) fprintf(stderr," %02x/%u",preview.state.packet[i],preview.state.rs[i]);
++                fprintf(stderr,"\n");
++            }
++            return fault;
++        }
+     }
+     if (!a->commit) { return NULL; }
+     uint64_t prior = s->pdi.state.transfers;
+     fault = dbpdi_access(&s->pdi, a->address, a->size, a->now, a->write, &a->value);
+     if (a->write && a->address == 0xf70001dc && s->pdi.state.transfers != prior) {
+-        if (s->dma->config.display_partial) { dbpanel_packet(s->panel, &s->pdi); }
++        if (s->dma->config.display_partial) {
++            unsigned before=s->panel->w810_frames;
++            dbpanel_packet(s->panel, &s->pdi);
++            if (s->pdi.config.w810_cold_latches && s->panel->w810_frames != before) {
++                s->display_completed = *s->time.count;
++            }
++        }
++        if (s->pdi.config.w810_cold_latches && (s->panel->index != 0x5c || !s->pdi.state.rs[0])) {
++            fprintf(stderr, "W810 PDI native PC=%08x packet:", a->pc);
++            for (unsigned i=0;i<s->pdi.state.packet_size;i++) fprintf(stderr," %02x/%u",s->pdi.state.packet[i],s->pdi.state.rs[i]);
++            fprintf(stderr,"\n");
++        }
+         if (s->omit_diagnostics) {
+             s->pdi_capture_count++;
+             return fault;
+@@ -82,7 +111,10 @@ const char *display_dma_fault(DB2010Display *s)
+     static const uint8_t rs[] = {0,0,0,0,0,0,1,1,0,0};
+     uint8_t selected[10]; memcpy(selected, s->pdi.state.packet, 10);
+     if (s->dma->config.display_partial) { selected[6] = selected[7] = 0; }
+-    if (s->pdi.state.packet_size != 10 || memcmp(selected,address,10) || memcmp(s->pdi.state.rs,rs,10)) {
++    if (s->pdi.config.w810_cold_latches) {
++        const uint8_t expected_rs[]={0,1,1,0};
++        if (s->pdi.state.packet_size!=4 || s->pdi.state.packet[0]!=0x15 || s->pdi.state.packet[3]!=0x5c || memcmp(s->pdi.state.rs,expected_rs,4)) return "w810_display_dma_gram_selection_unmodeled";
++    } else if (s->pdi.state.packet_size != 10 || memcmp(selected,address,10) || memcmp(s->pdi.state.rs,rs,10)) {
+         return "display_dma_gram_selection_unmodeled";
+     }
+     if (s->dma->config.display_partial) {
+@@ -90,7 +122,7 @@ const char *display_dma_fault(DB2010Display *s)
+             s->pdi.state.dma_bytes / 3 * 2 : s->pdi.state.dma_bytes);
+         if (fault) { return fault; }
+     }
+-    if (ch[0] < 0x4c000000 || ch[0] > 0x4c800000 - 16 || ch[0] % 4) {
++    if (ch[0] < 0x4c000000 || ch[0] > (s->pdi.config.w810_cold_latches ? 0x4d000000 : 0x4c800000) - 16 || ch[0] % 4) {
+         return "display_dma_source_address_unmodeled";
+     }
+     DB2010MemoryView view;
+@@ -130,6 +162,7 @@ static void display_pixels(DB2010Display *s, const uint8_t *data, unsigned bytes
+ 
+ static void display_first_burst(DB2010Display *s)
+ {
++    if (s->pdi.config.w810_cold_latches) { s->display_completed=0; } /* PIO frame is not completion of this DMA. */
+     if (s->dma->config.display_stream && s->display_first_burst_done) {
+         g_byte_array_set_size(s->display_pixels, 0);
+         qobject_unref(s->display_bursts);s->display_bursts = qlist_new();
+@@ -186,7 +219,7 @@ static bool display_burst(DB2010Display *s)
+ {
+     uint32_t source = s->dma->state.channel[5][0]; unsigned n = MIN(16, s->pdi.state.dma_bytes);
+     if (s->dma->state.channel[5][4] != 0xea53 || n != 16 || source % 4 ||
+-        source < 0x4c000000 || source > 0x4c800000 - n) {
++        source < 0x4c000000 || source > (s->pdi.config.w810_cold_latches ? 0x4d000000 : 0x4c800000) - n) {
+         db2010_link_stop(&s->faults, "display_dma_progress_unmodeled", source, n); return false;
+     }
+     DB2010MemoryView view;
+@@ -216,14 +249,12 @@ static void display_complete(DB2010Display *s)
+     if (s->dma->config.display_stream) {
+         s->display_frame_count++;
+         QDict *frame = qdict_new();GString *hex = g_string_sized_new(s->display_pixels->len * 2);
+-        for (unsigned i = 0; i < s->display_pixels->len; i++) { g_string_append_printf(hex, "%02x", s->display_pixels->data[i]); }
++        append_hex(hex, s->display_pixels->data, s->display_pixels->len);
+         if (s->dma->config.display_partial) {
+             if (!s->omit_diagnostics) { qdict_put_str(frame, "update_hex", hex->str); }
+             g_string_truncate(hex, 0);
+             if (s->panel->known_pixels == DBPANEL_PIXELS) {
+-                for (unsigned i = 0; i < sizeof(s->panel->pixels); i++) {
+-                    g_string_append_printf(hex, "%02x", s->panel->pixels[i]);
+-                }
++                append_hex(hex, s->panel->pixels, sizeof(s->panel->pixels));
+             }
+             qdict_put_int(frame, "cursor_start", s->panel->started_cursor);
+             qdict_put_int(frame, "cursor_end", s->panel->cursor);
+diff --git a/hw/arm/db2010-dsp-peer.c b/hw/arm/db2010-dsp-peer.c
+index 8b38516ea9..66c96c8b32 100644
+--- a/hw/arm/db2010-dsp-peer.c
++++ b/hw/arm/db2010-dsp-peer.c
+@@ -7,6 +7,17 @@
+ #include "db2010-dsp-peer.h"
+ #include "db2010-components.h"
+ 
++/* Rates that the original converts through one uploaded FIR stage. */
++static bool audio_needs_fir(const DB2010DspPeer *p)
++{
++    unsigned rate = p->state.audio.source_rate;
++    return rate == 16000 || rate == 22050 || rate == 24000 || rate == 32000;
++}
++static bool audio_triple(const DB2010DspPeer *p)
++{
++    return p->state.audio.source_rate == 16000 || p->state.audio.source_rate == 32000;
++}
++
+ typedef enum DB2010DspEventKind { DBDSP_REQUEST, DBDSP_TICK, DBDSP_ACK_STATUS } DB2010DspEventKind;
+ typedef struct DB2010DspEvent {
+     DB2010DspEventKind kind;
+@@ -350,7 +361,7 @@ const char *dsp_peer_submit_fault(DB2010FaLink *s)
+                     return NULL;
+                 }
+                 if (!p->state.mma_configured || p->state.mma_mode != 3 ||
+-                    ((p->state.audio.source_rate == 22050 || p->state.audio.source_rate == 16000) && !p->state.audio.coefficient_ready) ||
++                    (audio_needs_fir(p) && !p->state.audio.coefficient_ready) ||
+                     !p->state.ring4_buffered_words || p->state.audio.active || p->state.audio.completed) {
+                     return "dsp_peer_audio_start_lifecycle_unmodeled";
+                 }
+@@ -376,38 +387,29 @@ const char *dsp_peer_submit_fault(DB2010FaLink *s)
+                 /* Original startup request: format4/rate48000/stereo with the
+                  * inherited synthetic zero-stage coefficient query. This is
+                  * configuration acceptance, not codec or data consumption. */
++                /* One rule covers every captured request: rate enum, output
++                 * enum (2:44100, 3:48000), one optional rational FIR stage,
++                 * codec and its cc0x trailer. Mono sign-extends option FF.
++                 * Word4 is1 for file players and 0 for Demo Tour video. */
++                static const struct { uint8_t output, ratio, divide; } rates[] = {
++                    [3] = {3, 3, 1}, [4] = {2, 2, 1}, [5] = {3, 2, 1}, [6] = {3, 3, 2}, [7] = {2, 1}, [8] = {3, 1},
++                };
++                unsigned index = m->words[2], codec = m->words[4];
++                bool stereo = m->words[3] == 1;
++                bool known = count == 25 && index < ARRAY_SIZE(rates) && rates[index].output &&
++                    m->words[3] <= 1 && (codec == 1 || codec == 2);
++                bool fir = known && rates[index].ratio > 1;
+                 uint16_t setup[] = {
+-                    0x0e00, 8, 1, 2, 1, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+-                    0xffff, 0xffff, 0xffff, 0, 0, 1, 0, 0xcc02, 18
++                    0x0e00, index, stereo, codec, codec == 1 && index == 3 && !m->words[5] ? 0 : 1,
++                    known ? rates[index].output : 0, fir, fir ? rates[index].ratio : 0, 0, 0,
++                    fir ? rates[index].divide : 0, 0, 0, fir ? 32 : 0, 0, 0,
++                    fir ? 0 : 0xffff, 0xffff, 0xffff, fir, 0, stereo ? 1 : 0xffff, 0, 0xcc00 + codec, 18
+                 };
+-                /* Original0243 ringtone serializer declares44100/stereo. */
+-                if (m->words[2] == 7 && m->words[6] == 2) {
+-                    setup[1] = 7; setup[5] = 2;
+-                    /* Native4488D6E4 maps mono to0 and
+-                     * sign-extends the observed option byte FF toFFFF. */
+-                    if (m->words[3] == 0) {
+-                        setup[2] = 0; setup[21] = 0xffff;
+-                    }
+-                }
+-                if (m->words[2] == 4) {
+-                    const uint16_t opera[] = {
+-                        0x0e00, 4, 1, 2, 1, 2, 1, 2, 0, 0, 1, 0, 0, 32, 0, 0,
+-                        0, 0xffff, 0xffff, 1, 0, 1, 0, 0xcc02, 18
+-                    };
+-                    memcpy(setup, opera, sizeof(setup));
+-                }
+-                if (m->words[2] == 3) {
+-                    /* Native Demo Tour setup, format1/16000Hz/stereo.
+-                     * Only accept the captured serializer contract here;
+-                     * coefficient upload and encoded data remain guarded. */
+-                    const uint16_t video[] = {
+-                        0x0e00, 3, 1, 1, 0, 3, 1, 3, 0, 0, 1, 0, 0, 32, 0, 0,
+-                        0, 0xffff, 0xffff, 1, 0, 1, 0, 0xcc01, 18
+-                    };
+-                    memcpy(setup, video, sizeof(setup));
+-                }
+-                if (count != ARRAY_SIZE(setup) ||
++                if (!known ||
+                     memcmp(&m->words[1], setup, sizeof(setup))) {
++                    fprintf(stderr, "W810 MMA SETUP count=%u:", count);
++                    for (unsigned i = 1; i <= count; i++) { fprintf(stderr, " %04x", m->words[i]); }
++                    fprintf(stderr, "\n");
+                     return "dsp_peer_mma_setup_unmodeled";
+                 }
+                 if (p->state.mma_mode != 3 || !p->state.ring4_registered) {
+@@ -470,7 +472,7 @@ const char *dsp_peer_submit_fault(DB2010FaLink *s)
+                  * already-supported bulk ring prefill. It supplies source
+                  * bytes only; consumption still waits for native mode0. */
+                 if (!p->state.mma_configured ||
+-                    ((p->state.audio.source_rate == 22050 || p->state.audio.source_rate == 16000) && !p->state.audio.coefficient_ready) ||
++                    (audio_needs_fir(p) && !p->state.audio.coefficient_ready) ||
+                     (p->state.mma_mode != 3 && p->state.mma_mode != 0 &&
+                      !(p->state.mma_mode == 2 && p->state.audio.paused)) || !p->state.ring4_registered ||
+                     (p->state.audio.eof && !p->config.mma_drain) ||
+@@ -523,10 +525,10 @@ const char *dsp_peer_submit_fault(DB2010FaLink *s)
+         return "dsp_peer_midi_bank_unmodeled";
+     }
+     if (framed_dma && p->config.mma_mode && m->words[2] == 18) {
+-        if (!p->config.mma_buffer || (p->state.audio.source_rate != 22050 && p->state.audio.source_rate != 16000)) {
++        if (!p->config.mma_buffer || !audio_needs_fir(p)) {
+             return "dsp_peer_mma_packet_unmodeled";
+         }
+-        if (m->words[3] != (p->state.audio.source_rate == 16000 ? 64 : 48) ||
++        if (m->words[3] != (audio_triple(p) ? 64 : 48) ||
+             !p->state.mma_configured || p->state.mma_mode != 3 ||
+             !p->state.ring4_registered ||
+             p->state.audio.coefficient_ready || p->state.audio.active ||
+@@ -547,7 +549,7 @@ const char *dsp_peer_submit_fault(DB2010FaLink *s)
+               (p->state.mma_mode == 2 && p->state.audio.paused)))) || !p->state.ring4_registered) {
+             return "dsp_peer_ring_data_lifecycle_unmodeled";
+         }
+-        if ((p->state.audio.source_rate == 22050 || p->state.audio.source_rate == 16000) && !p->state.audio.coefficient_ready) {
++        if (audio_needs_fir(p) && !p->state.audio.coefficient_ready) {
+             return "dsp_peer_mma_coefficients_lifecycle_unmodeled";
+         }
+     }
+@@ -837,11 +839,10 @@ static void dbdsp_mailbox_complete(DB2010DspPeer *p, const DB2010DspEvent *e)
+                 p->state.phase = DBDSP_RX_WAIT;
+                 p->state.mma_requests++;
+                 if (p->config.mma_buffer) { p->state.mma_configured = true; }
+-                p->state.audio.source_rate = s->fa_mailbox.words[2] == 3 ? 16000 :
+-                    s->fa_mailbox.words[2] == 4 ? 22050 :
+-                    s->fa_mailbox.words[2] == 7 ? 44100 : 48000;
++                static const unsigned hz[] = {8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000};
++                p->state.audio.source_rate = hz[s->fa_mailbox.words[2]]; /* validated above */
+                 p->state.audio.source_channels = s->fa_mailbox.words[3] + 1;
+-                p->state.audio.source_codec = s->fa_mailbox.words[2] == 3 ? 1 : 0;
++                p->state.audio.source_codec = s->fa_mailbox.words[4] == 1 ? 1 : 0;
+                 p->state.audio.coefficient_ready = false;
+             } else {
+                 dbdsp_mma_mode(p, s->fa_mailbox.words[2], e->now);
+@@ -1002,7 +1003,7 @@ static void dbdsp_transfer_complete(DB2010DspPeer *p, const DB2010DspEvent *e)
+             1404, 1798, 607, -1383, -2506, -1531, 1128, 3414,
+             3068, -410, -4818, -6262, -1716, 8576, 20625, 28706
+         };
+-        bool video = p->state.audio.source_rate == 16000;
++        bool video = audio_triple(p);
+         unsigned taps = video ? ARRAY_SIZE(video_coefficients) : ARRAY_SIZE(coefficients);
+         unsigned bytes = video ? 128 : 96;
+         const uint8_t *data = p->state.payload;
+diff --git a/hw/arm/db2010-edsp.c b/hw/arm/db2010-edsp.c
+new file mode 100644
+index 0000000000..d5d5cb7390
+--- /dev/null
++++ b/hw/arm/db2010-edsp.c
+@@ -0,0 +1,79 @@
++/* Минимальный ответчик eDSP W810 (W810_EDSP=1). Код DSP НЕ исполняется.
++ *
++ * Протокол восстановлен по прошивке R4DB005:
++ *   0x44c3ea18  загрузка 12 сегментов в 0x502xxxxx, *0x50000000 |= 1 — пуск;
++ *   0x44c3ec98  бесконечное ожидание состояния 4 (0x4c0392fc);
++ *   ITCM 0x14b4 Edsp_Isr_Process, вектор OSE 25 = первичная линия 25:
++ *               0x5020e058 — слово событий, бит 6 → состояние 4, затем пишет 0;
++ *               0x50250006 & 3 — причина прерывания, 2 = обычная;
++ *   0x44c3f168  0x5020e030 бит 0 — «команда», DSP обязан сбросить.
++ * 0x50280000 и 0x502c0000 — назначение неизвестно, ячейки памяти с журналом.
++ * Допущение: задержка пуска 1 мс; содержимое команд не обрабатывается.
++ * SPDX-License-Identifier: GPL-2.0-or-later */
++#include "qemu/osdep.h"
++#include "qemu/timer.h"
++#include "qemu/error-report.h"
++#include "db2010-internal.h"
++
++#define EDSP_SHARED 0x5020e000u
++#define EDSP_IRQREG 0x50250000u
++#define EDSP_CTRL   0x50000000u
++#define EDSP_BOOT_NS 1000000
++
++static struct {
++    uint8_t mem[5][4096];
++    uint8_t seen[5][4096];
++    QEMUTimer *timer;
++    DB2010MachineState *s;
++    unsigned commands;
++} edsp;
++
++bool w810_edsp_enabled(void)
++{
++    return getenv("W810_EDSP") != NULL;
++}
++
++static void edsp_booted(void *opaque)
++{
++    uint8_t *ev = edsp.mem[0] + 0x58;
++    stw_le_p(ev, lduw_le_p(ev) | 0x40);
++    error_report("W810_EDSP ready: event 0x40, irq 25");
++    dbtimer_set_line(edsp.s->timer, DBIRQ_EDSP, true);
++}
++
++const char *w810_edsp_access(void *opaque, DB2010Access *a)
++{
++    uint32_t page = a->address & ~0xfffu, off = a->address & 0xfff;
++    unsigned n = page == EDSP_SHARED ? 0 : page == EDSP_IRQREG ? 1 : page == EDSP_CTRL ? 2 :
++                 page == 0x50280000 ? 3 : 4;
++    uint8_t *m = edsp.mem[n] + off;
++
++    if (a->commit && n && !(edsp.seen[n][off] & (a->write ? 2 : 1))) {
++        edsp.seen[n][off] |= a->write ? 2 : 1;
++        error_report("W810_EDSP reg %s %#x size=%u val=%#x pc=%#x", a->write ? "w" : "r",
++                     a->address, a->size, a->write ? a->value : lduw_le_p(m), a->pc);
++    }
++
++    if (!a->write) {
++        a->value = 0;
++        for (unsigned i = 0; i < a->size; i++) { a->value |= (uint32_t)m[i] << (8 * i); }
++        if (a->address == EDSP_IRQREG + 6) { a->value = 2; }
++        return NULL;
++    }
++    if (!a->commit) { return NULL; }
++    if (page == EDSP_CTRL && !off && (a->value & 1) && !(m[0] & 1)) {
++        edsp.s = opaque;
++        if (!edsp.timer) { edsp.timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, edsp_booted, NULL); }
++        timer_mod(edsp.timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + EDSP_BOOT_NS);
++        error_report("W810_EDSP start pc=%#x", a->pc);
++    }
++    for (unsigned i = 0; i < a->size; i++) { m[i] = a->value >> (8 * i); }
++    if (a->address == EDSP_SHARED + 0x30 && (a->value & 1)) {
++        m[0] &= ~1;
++        if (edsp.commands++ < 400) {
++            error_report("W810_EDSP command %#x pc=%#x lr=%#x", a->value, a->pc,
++                         (unsigned)((DB2010MachineState *)opaque)->cpu->env.regs[14]);
++        }
++    }
++    return NULL;
++}
+diff --git a/hw/arm/db2010-f500-port.c b/hw/arm/db2010-f500-port.c
+index 16badb76af..d115d0c1f2 100644
+--- a/hw/arm/db2010-f500-port.c
++++ b/hw/arm/db2010-f500-port.c
+@@ -1,6 +1,7 @@
+ /* Compiled DB2010 component. SPDX-License-Identifier: GPL-2.0-or-later */
+ #include "qemu/osdep.h"
+ #include "qemu/bswap.h"
++#include "qemu/error-report.h"
+ #include "qobject/qdict.h"
+ #include "qobject/qlist.h"
+ #include "db2010-f500-port.h"
+@@ -37,6 +38,15 @@ const DB2010F500Variant dbfp_auxiliary = {
+ };
+ #undef PORT_REG
+ 
++/* Разведка: сообщить о неизвестном слове и принять его. */
++static bool dbfp_explore(const char *what, uint32_t value)
++{
++    if (!getenv("W810_MMIO_LATCH")) { return false; }
++    static unsigned count;
++    if (count++ < 200) { error_report("W810_F500 %s %#x", what, value); }
++    return true;
++}
++
+ void dbfp_reset(DB2010F500Port *p)
+ {
+     p->state = (DB2010F500PortRuntime){0};
+@@ -70,7 +80,7 @@ static const char *dbfp_setup(DB2010F500Port *p, const DB2010F500Event *e)
+ {
+     const DB2010F500Variant *v = p->config.variant;
+     uint32_t *value = e->value;
+-    if ((*value & 0xff) != v->setup_value) { return "f500_port_setup_unmodeled"; }
++    if ((*value & 0xff) != v->setup_value && !dbfp_explore("setup", *value)) { return "f500_port_setup_unmodeled"; }
+     p->state.setup_value = *value & 0xff;
+     p->state.setup_known = true;
+     return NULL;
+@@ -91,7 +101,7 @@ static const char *dbfp_stage(DB2010F500Port *p, const DB2010F500Event *e)
+             break;
+         }
+     }
+-    if (!valid) { return "f500_port_command_unmodeled"; }
++    if (!valid && !dbfp_explore("command", word)) { return "f500_port_command_unmodeled"; }
+     if (!p->state.setup_known) { return "f500_port_setup_unknown"; }
+     if (p->state.strobe_high) { return "f500_port_strobe_incomplete"; }
+     p->state.word = word;
+diff --git a/hw/arm/db2010-fa-mailbox.c b/hw/arm/db2010-fa-mailbox.c
+index f170a835b8..548c6d644b 100644
+--- a/hw/arm/db2010-fa-mailbox.c
++++ b/hw/arm/db2010-fa-mailbox.c
+@@ -39,7 +39,13 @@ static const char *dbfm_stage_empty(DB2010FaMailbox *m, const DB2010MailboxEvent
+ }
+ static const char *dbfm_dispatch(DB2010FaMailbox *m, const DB2010MailboxEvent *e)
+ {
+-    if (e->kind == DBFM_STATUS) { e->access->value = m->busy; return NULL; }
++    if (e->kind == DBFM_STATUS) { e->access->value = m->busy | (m->control2_latched ? 2 : 0); return NULL; }
++    /* W810 449a081e/449a082a set bit1 twice during startup, without a packet.
++     * Capture writable control bit only; no DSP ready/IRQ or reply is fabricated. */
++    if (m->w810_control2 && e->kind == DBFM_SUBMIT && e->access->value == 2 && m->busy == DBFM_EMPTY) {
++        if (e->access->commit) { m->control2_latched = true; }
++        return NULL;
++    }
+     if (e->kind == DBFM_CONSUMED) { m->busy = DBFM_EMPTY; return NULL; }
+     if (e->kind == DBFM_SUBMIT && e->access->value != 1) { return "fa_mailbox_command_unmodeled"; }
+     switch (m->busy) {
+@@ -134,4 +140,4 @@ void dbfm_consumed(DB2010FaMailbox *mailbox)
+     dbfm_dispatch(mailbox, &e);
+ }
+ 
+-void dbfm_reset(DB2010FaMailbox *mailbox) { memset(mailbox, 0, sizeof(*mailbox)); }
++void dbfm_reset(DB2010FaMailbox *mailbox) { bool w810 = mailbox->w810_control2; memset(mailbox, 0, sizeof(*mailbox)); mailbox->w810_control2 = w810; }
+diff --git a/hw/arm/db2010-fa-mailbox.h b/hw/arm/db2010-fa-mailbox.h
+index a65d836a7b..0a902954ae 100644
+--- a/hw/arm/db2010-fa-mailbox.h
++++ b/hw/arm/db2010-fa-mailbox.h
+@@ -20,6 +20,7 @@ typedef struct DB2010FaMailbox {
+     DB2010MailboxSlot busy;
+     unsigned payload_words;
+     uint64_t submissions;
++    bool w810_control2, control2_latched;
+ } DB2010FaMailbox;
+ 
+ bool dbfm_contains(uint32_t address, unsigned size);
+diff --git a/hw/arm/db2010-internal.h b/hw/arm/db2010-internal.h
+index 909cf53964..53699d6b8e 100644
+--- a/hw/arm/db2010-internal.h
++++ b/hw/arm/db2010-internal.h
+@@ -53,7 +53,7 @@ typedef struct DB2010Region {
+     MemoryRegion storage;
+     MemoryRegion *mr;
+     uint32_t base, size;
+-    bool readonly, itcm, active;
++    bool readonly, itcm, active, mirror;
+     uint8_t *known, *initial, *initial_known;
+ } DB2010Region;
+ 
+@@ -125,6 +125,10 @@ struct DB2010MachineState {
+     bool has_f500_aux_port;
+     bool synthetic_kgen, kgen_final, synthetic_sha;
+     bool synthetic_etx;
++    /* Isolated KGEN mode4 input transport. No cryptographic transform. */
++    bool w810_kgen4_trace;
++    uint32_t kgen4_mode, kgen4_phase, kgen4_seed, kgen4_words, kgen4_chain_words;
++    uint32_t kgen4_chain[5], kgen4_input[16];
+     uint8_t etx_request[82];
+     uint64_t etx_calls;
+     uint32_t etx_last_request;
+@@ -140,6 +144,7 @@ struct DB2010MachineState {
+     GPtrArray *execution_proofs;
+     DB2010Tcm tcm[2];
+     bool cold_zero_reset_record;
++    uint32_t dtcm_reset_offset;
+     bool checkpoint_loaded;
+     char checkpoint_model_identity[65];
+     char *state_file;
+@@ -237,6 +242,12 @@ void guard_registers(DB2010MachineState *s, uint32_t addr,
+ void guard_memory(void *opaque, CPUARMState *env, uint32_t addr,
+                           unsigned size, unsigned operation, uint32_t value);
+ void db2010_runtime_observe(DB2010MachineState *s);
++bool w810_kg3_enabled(void);
++bool w810_edsp_enabled(void);
++const char *w810_edsp_access(void *opaque, DB2010Access *a);
++const char *w810_kgen4_probe_access(void *opaque, DB2010Access *a);
++const char *w810_kgen4_engine_access(void *opaque, DB2010Access *a);
++void db2010_rom_trace(DB2010MachineState *s, CPUARMState *env, uint32_t pc, unsigned size);
+ bool db2010_cpu_instruction_needed(void *opaque, uint32_t pc, uint32_t insn, bool thumb);
+ void db2010_cpu_instruction(void *opaque, CPUARMState *env, unsigned size, uint32_t insn);
+ void db2010_cpu_io(void *opaque, CPUARMState *env, uint32_t address,
+@@ -251,6 +262,7 @@ void select_timer_irq(DB2010MachineState *s, CPUARMState *env, bool candidate);
+ void timer_wfi(void *opaque, CPUARMState *env, unsigned size);
+ void synthetic_hash_api(DB2010MachineState *s, CPUARMState *env, uint32_t pc,
+                                unsigned size, bool sha);
++const char *w810_kgen4_trace_access(void *opaque, DB2010Access *a);
+ void synthetic_etx(DB2010MachineState *s, CPUARMState *env, uint32_t pc,
+                           unsigned size);
+ void guard_instruction(void *opaque, CPUARMState *env, uint32_t pc,
+diff --git a/hw/arm/db2010-keypad.c b/hw/arm/db2010-keypad.c
+index 4a08e5e9c1..fb30d1351a 100644
+--- a/hw/arm/db2010-keypad.c
++++ b/hw/arm/db2010-keypad.c
+@@ -33,14 +33,34 @@ static const Contact contacts[] = {
+      * samples it with all six rows high, then masks this column out of
+      * the six matrix samples. Native index30 translates to key code100. */
+     {"power", 6, 1},
++    /* W810 only: native table 446721a8, index 4, key code 28. */
++    {"activity", 0, 0x10},
+ };
++/* W810 R4EA031 decoder 44bbe938 treats each row4 contact as its own key.
++ * Directions observed on screen: down, up, left, select, right = bits 0..4. */
++static unsigned contact_columns(DB2010Keypad *s, const Contact *c)
++{
++    static const Contact w810[] = {
++        {"down", 4, 1}, {"up", 4, 2}, {"left", 4, 4}, {"right", 4, 0x10},
++    };
++    for (unsigned i = 0; s->w810_control && i < ARRAY_SIZE(w810); i++) {
++        if (!strcmp(c->name, w810[i].name)) { return w810[i].columns; }
++    }
++    return c->columns;
++}
++/* W810 table 446721a8 leaves the W800 walkman contact (5,1) unmapped;
++ * its walkman key is index 29 = (5,4), key code 31. */
++static bool w810_walkman(DB2010Keypad *s, const Contact *c)
++{
++    return s->w810_control && !strcmp(c->name, "walkman");
++}
+ static unsigned columns(DB2010Keypad *s)
+ {
+     unsigned result = 255;
+     for (unsigned i = 0; i < ARRAY_SIZE(contacts); i++) {
+         if ((s->pressed & (1u << i)) &&
+             (contacts[i].row == 6 || !(s->rows & (1u << contacts[i].row)))) {
+-            result &= ~contacts[i].columns;
++            result &= ~(w810_walkman(s, &contacts[i]) ? 0x10 : contact_columns(s, &contacts[i]));
+         }
+     }
+     return result;
+@@ -61,6 +81,13 @@ static const char *keypad_action(void *opaque, const DB2010DecodedAccess *d, DB2
+         } else {
+             switch (a->value) {
+             case 0x121: case 0x1a1: case 0x321: case 0x3a1: break;
++            case 0x124: case 0x1a4: case 0x324: case 0x3a4:
++                /* W810 R4DB005 44d2bcb8 reads two GDFS settings, defaults
++                 * to 2 and 5, and writes 0x124. 44d2bd38 ORs bit9; bit7
++                 * is the original scanner enable. This does not emulate
++                 * GDFS success or the Boot ROM. */
++                if (!s->w810_control) { return "keypad_control_write_unmodeled"; }
++                break;
+             default: return "keypad_control_write_unmodeled";
+             }
+             if (a->commit) {
+diff --git a/hw/arm/db2010-keypad.h b/hw/arm/db2010-keypad.h
+index 4fc45e21af..e44e10c18f 100644
+--- a/hw/arm/db2010-keypad.h
++++ b/hw/arm/db2010-keypad.h
+@@ -13,6 +13,7 @@ typedef struct DB2010Keypad {
+     uint32_t pressed;
+     uint16_t control, rows;
+     bool known, pending;
++    bool w810_control;
+     uint64_t transitions, applied_at, scans, acknowledgements;
+ } DB2010Keypad;
+ const DB2010RegMap *dbkey_map(void);
+diff --git a/hw/arm/db2010-memory-contracts.c b/hw/arm/db2010-memory-contracts.c
+index ae1a8f6454..4c79aac82f 100644
+--- a/hw/arm/db2010-memory-contracts.c
++++ b/hw/arm/db2010-memory-contracts.c
+@@ -137,7 +137,7 @@ static const char *nor_write_action(void *opaque, const DB2010DecodedAccess *d,
+     DB2010Nor *nor = opaque, preview = *nor;
+     return db2010_nor_write(a->commit ? nor : &preview, a->address, a->size, a->value, a->commit);
+ }
+-const DB2010RegMap *db2010_nor_map(void)
++const DB2010RegMap *db2010_nor_map(bool wide)
+ {
+     static const DB2010RegRule rules[] = {
+         DB_WINDOW(0, DBNOR_SIZE, .alignment = 1,
+@@ -146,20 +146,26 @@ const DB2010RegMap *db2010_nor_map(void)
+             .write = {.kind = DB_ACTION_CALLBACK, .widths = DB_WIDTH8 | DB_WIDTH16 | DB_WIDTH32,
+                       .callback = nor_write_action}),
+     };
+-    static DB2010RegMap map;
+-    static gsize initialized;
+-    if (g_once_init_enter(&initialized)) {
+-        const char *fault = db2010_regmap_init(&map, DBNOR_BASE, rules,
++    static const DB2010RegRule wide_rules[] = {
++        DB_WINDOW(0, DBNOR_W810_SIZE, .alignment = 1,
++            .read = {.kind = DB_ACTION_CALLBACK, .widths = DB_WIDTH8 | DB_WIDTH16 | DB_WIDTH32, .callback = nor_read_action},
++            .write = {.kind = DB_ACTION_CALLBACK, .widths = DB_WIDTH8 | DB_WIDTH16 | DB_WIDTH32, .callback = nor_write_action}),
++    };
++    static DB2010RegMap maps[2];
++    static gsize initialized[2];
++    unsigned idx = wide ? 1 : 0;
++    if (g_once_init_enter(&initialized[idx])) {
++        const char *fault = db2010_regmap_init(&maps[idx], DBNOR_BASE, wide ? wide_rules : rules,
+             ARRAY_SIZE(rules), "nor_access_unmodeled");
+         if (fault) { g_error("DB2010 NOR window layout: %s", fault); }
+-        g_once_init_leave(&initialized, 1);
++        g_once_init_leave(&initialized[idx], 1);
+     }
+-    return &map;
++    return &maps[idx];
+ }
+ const char *db2010_nor_bus_access(void *opaque, DB2010Access *a)
+ {
+     DB2010DecodedAccess d;
+-    const char *fault = db2010_reg_decode(db2010_nor_map(), a, &d);
++    const char *fault = db2010_reg_decode(db2010_nor_map(((DB2010Nor *)opaque)->uniform64), a, &d);
+     if (!fault) { return db2010_reg_execute(opaque, &d, a); }
+     /* Preserve custom range/width fault priority and read fault addresses for
+      * rejected window shapes. No successful native shape may bypass the map. */
+diff --git a/hw/arm/db2010-memory.c b/hw/arm/db2010-memory.c
+index 59d6bebef4..06b73119d7 100644
+--- a/hw/arm/db2010-memory.c
++++ b/hw/arm/db2010-memory.c
+@@ -65,6 +65,18 @@ const char *generate_section_table(DB2010MachineState *s, uint32_t *table,
+             table[section] = cpu_to_le32((section << 20) | attr);
+         }
+     }
++    /* W810 RAM-size detection directly probes the adjacent mirrored bank.
++     * Preserve every native section; supply only otherwise absent alias
++     * sections with the corresponding already-declared XRAM attributes. */
++    DB2010Region *mirror = find_region(s, 0x4d000000, 1);
++    if (mirror && mirror->mirror) {
++        for (unsigned i = 0; i < 16; i++) {
++            uint32_t src = le32_to_cpu(table[0x4c0+i]);
++            if ((src & 3) == 2 && !occupied[0x4d0+i]) {
++                table[0x4d0+i] = cpu_to_le32(((0x4d0u+i) << 20) | (src & 0x000fffff));
++            }
++        }
++    }
+     return NULL;
+ }
+ 
+@@ -86,7 +98,7 @@ DB2010Region *add_region(DB2010MachineState *s, const char *name,
+     DB2010Region *r;
+     unsigned i;
+     if (!size || base % 4096 || size % 4096 ||
+-        size > 0x2000000 || (uint64_t)base + size > (1ULL << 32)) {
++        size > ((s->has_nor && base==DBNOR_BASE) ? s->nor->size : DBNOR_SIZE) || (uint64_t)base + size > (1ULL << 32)) {
+         error_report("db2010: unsupported prepared region bounds");
+         exit(EXIT_FAILURE);
+     }
+@@ -106,8 +118,8 @@ DB2010Region *add_region(DB2010MachineState *s, const char *name,
+     r->active = true;
+     r->known = g_malloc0(size);
+     if (s->has_nor && base == 0x44000000) {
+-        if (size != 0x2000000 || !readonly) {
+-            error_report("db2010: NOR requires a 32 MiB read-only prepared array");
++        if (size != s->nor->size || !readonly) {
++            error_report("db2010: NOR requires a geometry-matched read-only prepared array");
+             exit(EXIT_FAILURE);
+         }
+         r->mr = db2010_device_nor_region(s->devices[DBDEV_NOR]);
+@@ -173,8 +185,8 @@ void tcm_write(CPUARMState *env, const ARMCPRegInfo *ri, uint64_t value)
+             }
+             if (!tcm->bank && s->cold_zero_reset_record) {
+                 /* Direct-MAIN cold input, not measured SRAM reset contents. */
+-                memset((uint8_t *)memory_region_get_ram_ptr(tcm->region->mr) + 0x604, 0, 28);
+-                memset(tcm->region->known + 0x604, 1, 28);
++                memset((uint8_t *)memory_region_get_ram_ptr(tcm->region->mr) + s->dtcm_reset_offset, 0, 28);
++                memset(tcm->region->known + s->dtcm_reset_offset, 1, 28);
+             }
+         }
+     }
+diff --git a/hw/arm/db2010-mstick.c b/hw/arm/db2010-mstick.c
+new file mode 100644
+index 0000000000..5ad83ca84f
+--- /dev/null
++++ b/hw/arm/db2010-mstick.c
+@@ -0,0 +1,263 @@
++/* Memory Stick PRO card and its host controller, W810 R4EA031.
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ *
++ * Controller layout is taken from the firmware driver memstick_pd.c
++ * (44bce6bc start, 44bcf06c interrupt, 44bcee5c/44bcef64 FIFO):
++ *   00 command: TPC << 12 | byte count     08 control (bit5 busy, latch)
++ *   0c status, write 1 to clear: 80 packet done, 40 INT from the card, 02 timeout
++ *   10 interrupt enable (bit7)             1c FIFO width: 3 word reads, 30 word writes
++ *   20 read FIFO  24 write FIFO            2c fill: low byte read, high byte write
++ * The card side is the public Memory Stick PRO command set.  Transfers take no
++ * time: a read packet is done when the last byte leaves the FIFO. */
++#include "qemu/osdep.h"
++#include "qemu/bswap.h"
++#include "qemu/error-report.h"
++#include "qemu/timer.h"
++#include "qemu/units.h"
++#include "qapi/error.h"
++#include "db2010-mstick.h"
++
++enum { DONE = 0x80, CARD_INT = 0x40, TIMEOUT = 0x02 };
++enum { CED = 0x80, ERR = 0x40, BREQ = 0x20, CMDNK = 0x01 };
++#define PART 128u /* first sector of the only partition */
++
++static bool block_io(DB2010Mstick *s, uint32_t lba, void *data, bool write)
++{
++    if (lseek(s->fd, (off_t)lba * 512, SEEK_SET) < 0) { return false; }
++    return write ? qemu_write_full(s->fd, data, 512) == 512 : read(s->fd, data, 512) == 512;
++}
++
++/* What the card itself does on FORMAT: one FAT16 partition, empty. */
++static bool format_card(DB2010Mstick *s)
++{
++    uint8_t b[512];
++    uint32_t total = s->sectors - PART, cluster = s->sectors > 2048 * 1024 ? 64 : 32;
++    uint32_t root = 32, fat = 1, reserved;
++    while ((uint64_t)fat * 256 < (total - root - 2 * fat) / cluster + 2) { fat++; }
++    reserved = cluster - (root + 2 * fat) % cluster; /* data starts on a cluster boundary */
++
++    memset(b, 0, sizeof(b));
++    b[446 + 1] = 2; b[446 + 2] = 3; b[446 + 4] = 6;
++    b[446 + 5] = 0xfe; b[446 + 6] = 0xff; b[446 + 7] = 0xff;
++    stl_le_p(b + 446 + 8, PART); stl_le_p(b + 446 + 12, total);
++    stw_le_p(b + 510, 0xaa55);
++    if (!block_io(s, 0, b, true)) { return false; }
++
++    memset(b, 0, sizeof(b));
++    for (uint32_t i = 0; i < 2 * fat + root; i++) {
++        if (!block_io(s, PART + reserved + i, b, true)) { return false; }
++    }
++    stw_le_p(b, 0xfff8); stw_le_p(b + 2, 0xffff);
++    if (!block_io(s, PART + reserved, b, true) || !block_io(s, PART + reserved + fat, b, true)) { return false; }
++
++    memset(b, 0, sizeof(b));
++    b[0] = 0xeb; b[1] = 0x3c; b[2] = 0x90;
++    memcpy(b + 3, "MSDOS5.0", 8);
++    stw_le_p(b + 11, 512); b[13] = cluster; stw_le_p(b + 14, reserved); b[16] = 2;
++    stw_le_p(b + 17, root * 16);
++    if (total < 65536) { stw_le_p(b + 19, total); } else { stl_le_p(b + 32, total); }
++    b[21] = 0xf8; stw_le_p(b + 22, fat); stw_le_p(b + 24, 63); stw_le_p(b + 26, 255);
++    stl_le_p(b + 28, PART);
++    b[36] = 0x80; b[38] = 0x29; stl_le_p(b + 39, 0x57383130);
++    memcpy(b + 43, "NO NAME    FAT16   ", 19);
++    stw_le_p(b + 510, 0xaa55);
++    return block_io(s, PART, b, true);
++}
++
++void dbms_open(DB2010Mstick *s, const char *image, uint64_t size_mb)
++{
++    bool fresh = access(image, F_OK) != 0;
++    Error *err = NULL;
++    s->fd = fresh ? qemu_create(image, O_RDWR | O_EXCL, 0644, &err) : qemu_open(image, O_RDWR, NULL);
++    if (s->fd < 0 && !fresh) { s->read_only = true; s->fd = qemu_open(image, O_RDONLY, &err); }
++    if (s->fd < 0) { error_report("db2010: memory card %s: %s", image, error_get_pretty(err)); exit(EXIT_FAILURE); }
++#ifndef _WIN32
++    if (!s->read_only && qemu_lock_fd(s->fd, 0, 0, true) < 0) {
++        error_report("db2010: memory card %s is used by another phone", image); exit(EXIT_FAILURE);
++    }
++#endif
++    if (fresh && ftruncate(s->fd, size_mb << 20)) {
++        error_report("db2010: memory card %s: no space", image); exit(EXIT_FAILURE);
++    }
++    int64_t size = lseek(s->fd, 0, SEEK_END);
++    if (size < 16 * MiB || size > 2 * (int64_t)GiB || size % MiB) {
++        error_report("db2010: memory card %s must be 16..2048 MB", image); exit(EXIT_FAILURE);
++    }
++    s->sectors = size / 512;
++    if (fresh && !format_card(s)) { error_report("db2010: memory card %s: format failed", image); exit(EXIT_FAILURE); }
++    s->image = g_strdup(image);
++    s->present = true;
++}
++
++static void update(DB2010Mstick *s)
++{
++    db2010_signal_set(&s->irq, (s->control & 0x80) && (s->status & (DONE | CARD_INT | TIMEOUT)));
++}
++static void card_int(DB2010Mstick *s, uint8_t flags)
++{
++    s->regs[1] = flags;
++    s->status |= CARD_INT;
++}
++static void card_ready(void *opaque)
++{
++    DB2010Mstick *s = opaque;
++    if (s->powered) { card_int(s, CED); update(s); }
++}
++void dbms_connect(DB2010Mstick *s) { s->ready = timer_new_ns(QEMU_CLOCK_VIRTUAL, card_ready, s); }
++
++void dbms_power(DB2010Mstick *s, bool on)
++{
++    if (!s->present || on == s->powered) { return; }
++    s->powered = on;
++    if (getenv("W810_MSTICK_LOG")) { fprintf(stderr, "W810 MSTICK power %s\n", on ? "on" : "off"); }
++    s->mode = MS_IDLE;
++    s->rx_at = s->rx_len = s->tx_len = s->want = 0;
++    s->status = 0;
++    memset(s->regs, 0, sizeof(s->regs));
++    memset(s->window, 0, sizeof(s->window));
++    s->regs[2] = s->read_only; /* status 0: write protect */
++    s->regs[4] = 1;            /* type: PRO; category and class stay 0: storage, read/write */
++    if (on) { timer_mod(s->ready, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 5 * SCALE_MS); }
++    else { timer_del(s->ready); }
++    update(s);
++}
++
++static void attributes(DB2010Mstick *s, uint32_t sector, uint8_t *b)
++{
++    uint32_t unit = s->sectors > 1024 * 1024 ? 64 : 32;
++    memset(b, 0, 512);
++    if (sector) { return; }
++    stw_be_p(b, 0xa5c3); stw_be_p(b + 2, 0x0100); b[4] = 1; /* one entry */
++    stl_be_p(b + 0x10, 0x1a0); stl_be_p(b + 0x14, 96); b[0x18] = 0x10; /* system information */
++    uint8_t *i = b + 0x1a0;
++    i[0] = 2; /* PRO */
++    stw_be_p(i + 2, unit);
++    stw_be_p(i + 4, s->sectors / unit); stw_be_p(i + 6, s->sectors / unit);
++    stw_be_p(i + 8, 512);
++    stw_be_p(i + 0x2c, 512);
++    i[0x33] = 1;
++}
++static void next_block(DB2010Mstick *s)
++{
++    if (!s->left) { s->mode = MS_IDLE; card_int(s, CED); return; }
++    if (s->mode == MS_ATTRIBUTES) {
++        attributes(s, s->lba, s->block);
++    } else if (s->mode == MS_READ) {
++        if (!block_io(s, s->lba, s->block, false)) { s->mode = MS_IDLE; card_int(s, CED | ERR); return; }
++        s->sectors_read++;
++    }
++    card_int(s, BREQ);
++}
++static void card_command(DB2010Mstick *s, uint8_t command)
++{
++    uint32_t count = lduw_be_p(s->regs + 0x11), at = ldl_be_p(s->regs + 0x13);
++    s->commands++; s->last_command = command;
++    if (getenv("W810_MSTICK_LOG")) {
++        fprintf(stderr, "W810 MSTICK cmd=%02x lba=%u count=%u\n", command, at, count);
++    }
++    switch (command) {
++    case 0x20: case 0x21: /* read, write */
++        if (!count || at >= s->sectors || count > s->sectors - at || (command == 0x21 && s->read_only)) {
++            card_int(s, CED | ERR); break;
++        }
++        s->mode = command == 0x20 ? MS_READ : MS_WRITE; s->lba = at; s->left = count;
++        next_block(s); break;
++    case 0x24: /* attributes */
++        s->mode = MS_ATTRIBUTES; s->lba = at; s->left = count;
++        next_block(s); break;
++    case 0x10: /* format */
++        s->mode = MS_IDLE;
++        card_int(s, !s->read_only && format_card(s) ? CED : CED | ERR); break;
++    case 0x26: /* erase: contents become undefined, keeping them is allowed */
++    case 0x11: case 0x12: case 0x13: case 0x25: /* sleep, wake, clear, stop */
++        s->mode = MS_IDLE; card_int(s, CED); break;
++    default: card_int(s, CMDNK); break;
++    }
++}
++static void packet_written(DB2010Mstick *s)
++{
++    unsigned n = s->want;
++    s->want = s->tx_len = 0;
++    s->status |= DONE;
++    switch (s->command >> 12) {
++    case 0x8: memcpy(s->window, s->tx, MIN(n, 4)); break;
++    case 0xb: for (unsigned i = 0; i < n; i++) { s->regs[(s->window[2] + i) & 255] = s->tx[i]; } break;
++    case 0xe: card_command(s, s->tx[0]); break;
++    case 0x9:
++        memcpy(s->regs + 0x11, s->tx + 1, 6);
++        card_command(s, s->tx[0]); break;
++    case 0xd:
++        if (s->mode != MS_WRITE || n != 512) { break; }
++        if (!block_io(s, s->lba, s->tx, true)) { s->mode = MS_IDLE; card_int(s, CED | ERR); break; }
++        s->sectors_written++; s->lba++; s->left--;
++        next_block(s); break;
++    }
++}
++static void packet_read(DB2010Mstick *s) /* the FIFO has been emptied */
++{
++    s->status |= DONE;
++    if (s->command >> 12 == 2 && s->mode != MS_IDLE && s->mode != MS_WRITE) {
++        s->lba++; s->left--;
++        next_block(s);
++    }
++}
++static void start_packet(DB2010Mstick *s, uint16_t command)
++{
++    unsigned n = command & 0x3ff, tpc = command >> 12;
++    s->command = command;
++    if (!s->powered || !n || n > 512) { s->tx_len = 0; s->status |= DONE | TIMEOUT; return; }
++    if (tpc & 8) { /* SET_CMD fills the FIFO first, the others afterwards */
++        s->want = n;
++        if (s->tx_len >= n) { packet_written(s); }
++        return;
++    }
++    memset(s->rx, 0, sizeof(s->rx));
++    switch (tpc) {
++    case 0x2: if (s->mode == MS_READ || s->mode == MS_ATTRIBUTES) { memcpy(s->rx, s->block, 512); } break;
++    case 0x4: for (unsigned i = 0; i < n; i++) { s->rx[i] = s->regs[(s->window[0] + i) & 255]; } break;
++    case 0x7: s->rx[0] = s->regs[1]; break;
++    }
++    s->rx_at = 0; s->rx_len = n; s->tx_len = 0;
++}
++
++const char *dbms_access(void *opaque, DB2010Access *a)
++{
++    DB2010Mstick *s = opaque;
++    unsigned reg = a->address & 0xfff, width;
++    if (reg >= 64 || (reg & 1)) { return "memorystick_register_unmodeled"; }
++    if (!a->write) {
++        switch (reg) {
++        case 0x00: a->value = s->command; break;
++        case 0x0c: a->value = s->status; break;
++        case 0x10: a->value = s->control; break;
++        case 0x2c: a->value = MIN(s->rx_len - s->rx_at, 16); break; /* writes are taken at once */
++        case 0x20:
++            width = (s->latch[0x1c / 2] & 3) ? 4 : 1;
++            a->value = 0;
++            for (unsigned i = 0; i < width && s->rx_at + i < s->rx_len; i++) {
++                a->value |= (uint32_t)s->rx[s->rx_at + i] << (8 * i);
++            }
++            if (a->commit && s->rx_at < s->rx_len) {
++                s->rx_at = MIN(s->rx_at + width, s->rx_len);
++                if (s->rx_at == s->rx_len) { packet_read(s); update(s); }
++            }
++            break;
++        default: a->value = s->latch[reg / 2]; break;
++        }
++        return NULL;
++    }
++    if (!a->commit) { return NULL; }
++    switch (reg) {
++    case 0x00: start_packet(s, a->value); break;
++    case 0x0c: s->status &= ~a->value; break;
++    case 0x10: s->control = a->value; break;
++    case 0x24:
++        width = (s->latch[0x1c / 2] & 0x30) ? 4 : 1;
++        for (unsigned i = 0; i < width && s->tx_len < sizeof(s->tx); i++) { s->tx[s->tx_len++] = a->value >> (8 * i); }
++        if (s->want && s->tx_len >= s->want) { packet_written(s); }
++        break;
++    default: s->latch[reg / 2] = a->value; break;
++    }
++    update(s);
++    return NULL;
++}
+diff --git a/hw/arm/db2010-mstick.h b/hw/arm/db2010-mstick.h
+new file mode 100644
+index 0000000000..c7f515a767
+--- /dev/null
++++ b/hw/arm/db2010-mstick.h
+@@ -0,0 +1,32 @@
++/* Memory Stick PRO slot of the W810. SPDX-License-Identifier: GPL-2.0-or-later */
++#ifndef DB2010_MSTICK_H
++#define DB2010_MSTICK_H
++#include "db2010-bus.h"
++#include "db2010-links.h"
++typedef struct DB2010Mstick {
++    bool present; /* a card image is configured */
++    const char *image;
++    uint32_t sectors;
++    int fd;
++    bool read_only, powered;
++    DB2010Signal irq;
++    QEMUTimer *ready;
++
++    /* host controller 0xfc010000 */
++    uint16_t latch[32], command, status, control;
++    uint8_t rx[512], tx[512];
++    unsigned rx_at, rx_len, tx_len, want;
++
++    /* the stick */
++    uint8_t regs[256], window[4]; /* window: read address/size, write address/size */
++    uint8_t block[512];
++    enum { MS_IDLE, MS_READ, MS_WRITE, MS_ATTRIBUTES } mode;
++    uint32_t lba, left;
++    uint64_t sectors_read, sectors_written, commands;
++    uint8_t last_command;
++} DB2010Mstick;
++void dbms_open(DB2010Mstick *s, const char *image, uint64_t size_mb);
++void dbms_connect(DB2010Mstick *s);
++void dbms_power(DB2010Mstick *s, bool on);
++const char *dbms_access(void *opaque, DB2010Access *a);
++#endif
+diff --git a/hw/arm/db2010-nor.c b/hw/arm/db2010-nor.c
+index 9501b2dcaa..cd021ee54b 100644
+--- a/hw/arm/db2010-nor.c
++++ b/hw/arm/db2010-nor.c
+@@ -11,7 +11,7 @@
+ #include "db2010-nor.h"
+ 
+ #define BASE DBNOR_BASE
+-#define SIZE DBNOR_SIZE
++#define SIZE (n->size)
+ #define PART_SIZE 0x200000u
+ 
+ static uint32_t number(QDict *d, const char *key, uint32_t max)
+@@ -55,7 +55,9 @@ void db2010_nor_configure(DB2010Nor *n, QDict *state)
+         3,0,0x80,0,0x64,0,2,3,
+     };
+     unsigned i;
+-    if (!d || !named(d,"profile","intel-l18-256m-top") ||
++    n->uniform64 = d && named(d,"profile","intel-tyax-512m-uniform-experimental");
++    n->size = n->uniform64 ? DBNOR_W810_SIZE : DBNOR_SIZE;
++    if (!d || (!n->uniform64 && !named(d,"profile","intel-l18-256m-top")) ||
+         number(d,"address",UINT32_MAX) != BASE || number(d,"size",UINT32_MAX) != SIZE ||
+         number(d,"partition_size",UINT32_MAX) != PART_SIZE ||
+         !named(d,"completion","synchronous") || !named(d,"initial_array","unknown") ||
+@@ -70,6 +72,9 @@ void db2010_nor_configure(DB2010Nor *n, QDict *state)
+         /* Explicit ARMv5 odd-LDRH hypothesis, not measured handset behavior. */
+         n->unaligned_array_halfwords = true;
+     }
++    if (n->uniform64 && qdict_haskey(d, "diagnostic_read_overlay")) {
++        error_report("db2010: W810 experimental NOR does not support W800 digest overlays"); exit(EXIT_FAILURE);
++    }
+     if (qdict_haskey(d, "diagnostic_read_overlay")) {
+         QDict *overlay = qobject_to(QDict, qdict_get(d, "diagnostic_read_overlay"));
+         QList *entries = overlay ? qobject_to(QList, qdict_get(overlay, "entries")) : NULL;
+@@ -194,6 +199,14 @@ void db2010_nor_configure(DB2010Nor *n, QDict *state)
+     for (i=0;i<G_N_ELEMENTS(root);i++) {
+         n->cfi[0x10+i]=root[i]; n->cfi_known[0x10+i]=true;
+     }
++    if (n->uniform64) {
++        /* Experimental uniform 64 MiB CFI geometry from sequ's observed prior profile.
++         * 512 x 128 KiB; the actual flash part has not been measured. */
++        n->cfi[0x27] = 26; n->cfi[0x2c] = 1;
++        n->cfi[0x2d] = 0xff; n->cfi[0x2e] = 1;
++        n->cfi[0x2f] = 0; n->cfi[0x30] = 2;
++        for (i=0x31;i<=0x34;i++) { n->cfi[i]=0; }
++    }
+     if (qdict_haskey(d,"extended_cfi")) {
+         if (!named(d,"extended_cfi","intel-l18-256m-top-v1.3")) {
+             error_report("db2010: unsupported extended CFI profile"); exit(EXIT_FAILURE);
+@@ -219,13 +232,15 @@ void db2010_nor_configure(DB2010Nor *n, QDict *state)
+     }
+ }
+ 
+-static unsigned block_at(uint32_t off)
++static unsigned block_at(DB2010Nor *n, uint32_t off)
+ {
++    if (n->uniform64) { return off / 0x20000; }
+     return off < 0x1fe0000 ? off/0x20000 : 255+(off-0x1fe0000)/0x8000;
+ }
+ 
+-static uint32_t block_start(unsigned block)
++static uint32_t block_start(DB2010Nor *n, unsigned block)
+ {
++    if (n->uniform64) { return block * 0x20000; }
+     return block<255 ? block*0x20000 : 0x1fe0000+(block-255)*0x8000;
+ }
+ 
+@@ -358,9 +373,9 @@ static const char *dbnor_read_array(DB2010Nor *n, const DB2010NorEvent *e)
+ }
+ static const char *dbnor_read_identifier(DB2010Nor *n, const DB2010NorEvent *e)
+ {
+-    unsigned block=block_at(e->position);
++    unsigned block=block_at(n, e->position);
+     unsigned rel=(e->position%PART_SIZE)/2;
+-    unsigned lock_rel=(e->position-block_start(block))/2;
++    unsigned lock_rel=(e->position-block_start(n, block))/2;
+     uint32_t word=0;
+     if (lock_rel==2) { word=n->locked[block] | (n->down[block]<<1); }
+     else if (rel==0) { word=n->manufacturer; }
+@@ -437,10 +452,10 @@ static const char *dbnor_pending_erase(DB2010Nor *n, DB2010NorPart *p, const DB2
+     bool commit=e->commit;
+     if (value!=0xd0) { return "nor_unsupported_erase_confirm"; }
+     if (protected(n,block)) { p->status|=0x22; }
+-    else if (overlay_overlap(n, BASE + block_start(block), block<255 ? 0x20000 : 0x8000)) {
++    else if (overlay_overlap(n, BASE + block_start(n, block), (n->uniform64 || block<255) ? 0x20000 : 0x8000)) {
+         return "nor_overlay_erase_unmodeled";
+     } else if (commit) {
+-        uint32_t start=block_start(block), length=block<255 ? 0x20000 : 0x8000;
++        uint32_t start=block_start(n, block), length=(n->uniform64 || block<255) ? 0x20000 : 0x8000;
+         memset(n->array+start,255,length); memset(n->known+start,1,length);
+     }
+     n->operations++; p->mode=DBNOR_STATUS; p->pending=DBNOR_NONE; return NULL;
+@@ -532,7 +547,7 @@ const char *db2010_nor_write(DB2010Nor *n, uint32_t address, unsigned size,
+     DB2010NorPart *p;
+     unsigned block;
+     if (address<BASE || (uint64_t)off+size>SIZE) { return "nor_out_of_range"; }
+-    p=&n->part[off/PART_SIZE]; block=block_at(off);
++    p=&n->part[off/PART_SIZE]; block=block_at(n, off);
+     if (size==1 && n->bridge) {
+         if (p->pending!=DBNOR_NONE) { return "nor_bridge_byte_pending_sequence"; }
+         value&=255;
+@@ -550,6 +565,28 @@ const char *db2010_nor_write(DB2010Nor *n, uint32_t address, unsigned size,
+     return NULL;
+ }
+ 
++typedef struct DBNorReadWindow {
++    MemoryRegion mr;
++    DB2010Nor *nor;
++    uint32_t offset;
++} DBNorReadWindow;
++/* Other partitions stay directly readable while one accepts commands, as on
++ * the multi-partition chip. The view changes performance, never read values. */
++static void command_view(DB2010Nor *n, unsigned part, bool enable)
++{
++    n->idle_reads[part] = 0;
++    if (n->command_on[part] != enable) {
++        n->command_on[part] = enable;
++        memory_region_set_enabled(&n->command_windows[part].mr, enable);
++    }
++}
++void db2010_nor_sync_views(DB2010Nor *n)
++{
++    memory_region_rom_device_set_romd(n->mr, true);
++    for (unsigned i = 0; i < SIZE/PART_SIZE; i++) {
++        command_view(n, i, n->part[i].mode != DBNOR_ARRAY);
++    }
++}
+ static uint64_t native_read(void *opaque, hwaddr offset, unsigned size)
+ {
+     DB2010Nor *n=opaque;
+@@ -589,14 +626,17 @@ static uint64_t overlay_read(void *opaque, hwaddr offset, unsigned size)
+ static void native_write(void *opaque, hwaddr offset, uint64_t value, unsigned size)
+ {
+     DB2010Nor *n=opaque;
+-    unsigned i;
+-    bool array=true;
++    unsigned part = offset/PART_SIZE;
++    uint64_t operations = n->operations;
+     const char *fault=db2010_nor_write(n,BASE+offset,size,value,true);
+     /* All guest stores were previewed before reaching the native bus. */
+     g_assert(!fault);
+-    for (i=0;i<16;i++) { array &= n->part[i].mode==DBNOR_ARRAY; }
+-    memory_region_rom_device_set_romd(n->mr,array);
+-    memory_region_set_dirty(n->mr,0,SIZE);
++    memory_region_rom_device_set_romd(n->mr, true); /* ends a probe view */
++    if (n->part[part].mode != DBNOR_ARRAY) { command_view(n, part, true); }
++    n->idle_reads[part] = 0;
++    if (n->operations != operations) {
++        memory_region_set_dirty(n->mr, part*PART_SIZE, PART_SIZE);
++    }
+ }
+ 
+ static void overlay_write(void *opaque, hwaddr offset, uint64_t value, unsigned size)
+@@ -617,11 +657,13 @@ static const MemoryRegionOps ops = {
+     .impl={ .min_access_size=1, .max_access_size=4, .unaligned=true },
+ };
+ 
++static void command_windows_init(DB2010Nor *n, Object *owner);
+ void db2010_nor_init(DB2010Nor *n, MemoryRegion *mr, uint8_t *known, const char *name, Object *owner)
+ {
+     n->mr=mr; n->known=known;
+     memory_region_init_rom_device(mr,owner,&ops,n,name,SIZE,&error_fatal);
+     n->array=memory_region_get_ram_ptr(mr);
++    command_windows_init(n, owner);
+     if (n->overlay_count) {
+         /* A page-aligned bank view avoids a ROMD fast-path read beginning
+          * just outside a tiny overlay and spanning its first bytes. The
+@@ -632,11 +674,39 @@ void db2010_nor_init(DB2010Nor *n, MemoryRegion *mr, uint8_t *known, const char
+     }
+ }
+ 
+-typedef struct DBNorReadWindow {
+-    MemoryRegion mr;
+-    DB2010Nor *nor;
+-    uint32_t offset;
+-} DBNorReadWindow;
++static uint64_t command_read(void *opaque, hwaddr offset, unsigned size)
++{
++    DBNorReadWindow *w = opaque;
++    DB2010Nor *n = w->nor;
++    unsigned part = w->offset/PART_SIZE;
++    uint64_t value = native_read(n, w->offset + offset, size);
++    if (n->part[part].mode == DBNOR_ARRAY && ++n->idle_reads[part] > 4096) {
++        command_view(n, part, false);
++    }
++    return value;
++}
++static void command_write(void *opaque, hwaddr offset, uint64_t value, unsigned size)
++{
++    DBNorReadWindow *w = opaque;
++    native_write(w->nor, w->offset + offset, value, size);
++}
++static const MemoryRegionOps command_ops = {
++    .read = command_read, .write = command_write, .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = {.min_access_size = 1, .max_access_size = 4, .unaligned = true},
++    .impl = {.min_access_size = 1, .max_access_size = 4, .unaligned = true},
++};
++static void command_windows_init(DB2010Nor *n, Object *owner)
++{
++    n->command_windows = g_new0(DBNorReadWindow, SIZE/PART_SIZE);
++    for (unsigned i = 0; i < SIZE/PART_SIZE; i++) {
++        DBNorReadWindow *w = &n->command_windows[i];
++        w->nor = n; w->offset = i * PART_SIZE;
++        g_autofree char *name = g_strdup_printf("db2010.nor-command-%u", i);
++        memory_region_init_io(&w->mr, owner, &command_ops, w, name, PART_SIZE);
++        memory_region_set_enabled(&w->mr, false);
++        memory_region_add_subregion_overlap(n->mr, w->offset, &w->mr, 2);
++    }
++}
+ static uint64_t unknown_read(void *opaque, hwaddr offset, unsigned size)
+ {
+     DBNorReadWindow *w = opaque;
+@@ -685,10 +755,10 @@ void db2010_nor_reset(DB2010Nor *n)
+     memset(n->part,0,sizeof(n->part));
+     memset(n->locked,n->initial_locked,sizeof(n->locked));
+     memset(n->down,0,sizeof(n->down));
+-    for (i=0;i<16;i++) { n->part[i].status=0x80; }
++    for (i=0;i<SIZE/PART_SIZE;i++) { n->part[i].status=0x80; }
+     n->rcr=n->initial_rcr; n->commands=n->operations=0;
+     n->overlay_reads=n->overlay_bytes=0;
+-    memory_region_rom_device_set_romd(n->mr,true);
++    db2010_nor_sync_views(n);
+ }
+ 
+ QDict *db2010_nor_snapshot(DB2010Nor *n)
+@@ -696,7 +766,7 @@ QDict *db2010_nor_snapshot(DB2010Nor *n)
+     QDict *result=qdict_new();
+     QList *parts=qlist_new(), *locks=qlist_new();
+     unsigned i;
+-    for (i=0;i<16;i++) {
++    for (i=0;i<SIZE/PART_SIZE;i++) {
+         QDict *p=qdict_new();
+         qdict_put_int(p,"mode",n->part[i].mode);
+         qdict_put_int(p,"status",n->part[i].status);
+@@ -705,7 +775,7 @@ QDict *db2010_nor_snapshot(DB2010Nor *n)
+         qdict_put_int(p,"buffer_words",n->part[i].used);
+         qlist_append(parts,p);
+     }
+-    for (i=0;i<259;i++) {
++    for (i=0;i<(n->uniform64 ? 512 : 259);i++) {
+         qlist_append_int(locks,n->locked[i] | (n->down[i]<<1));
+     }
+     if (n->unaligned_array_halfwords) {
+@@ -740,6 +810,7 @@ QDict *db2010_nor_snapshot(DB2010Nor *n)
+         }
+         qdict_put(overlay, "entries", entries); qdict_put(result, "diagnostic_read_overlay", overlay);
+     }
++    if (n->uniform64) { qdict_put_int(result,"experimental_size", n->size); }
+     qdict_put(result,"partitions",parts); qdict_put(result,"locks",locks);
+     qdict_put_int(result,"rcr",n->rcr);
+     qdict_put_int(result,"commands",n->commands); qdict_put_int(result,"operations",n->operations);
+diff --git a/hw/arm/db2010-nor.h b/hw/arm/db2010-nor.h
+index 3e1e51f3c2..3a93460e8e 100644
+--- a/hw/arm/db2010-nor.h
++++ b/hw/arm/db2010-nor.h
+@@ -4,6 +4,7 @@
+ 
+ #define DBNOR_BASE 0x44000000u
+ #define DBNOR_SIZE 0x02000000u
++#define DBNOR_W810_SIZE 0x04000000u
+ 
+ #include "system/memory.h"
+ #include "qobject/qdict.h"
+@@ -36,7 +37,9 @@ typedef struct DB2010Nor {
+     MemoryRegion *mr;
+     CPUARMState *env;
+     uint8_t *array, *known;
+-    bool locked[259], down[259];
++    uint32_t size;
++    bool uniform64;
++    bool locked[512], down[512];
+     bool initial_locked, wp_high, mirrored, bridge, probes, retry;
+     bool has_rcr, id_cfi, has_unique, unaligned_array_halfwords;
+     bool has_protection_lock0, protection_lock0_known;
+@@ -46,10 +49,13 @@ typedef struct DB2010Nor {
+     uint16_t manufacturer, device, rcr, initial_rcr, cfi[512];
+     bool cfi_known[512];
+     uint64_t unique, commands, operations;
+-    DB2010NorPart part[16];
++    DB2010NorPart part[32];
+     MemoryRegion overlay_mr;
+     bool research_guards;
+     GArray *unknown_windows;
++    struct DBNorReadWindow *command_windows; /* one per partition */
++    bool command_on[32];
++    unsigned idle_reads[32];
+     unsigned overlay_count;
+     DB2010NorOverlay overlay[2];
+     uint64_t overlay_reads, overlay_bytes;
+@@ -58,6 +64,7 @@ typedef struct DB2010Nor {
+ void db2010_nor_configure(DB2010Nor *n, QDict *state);
+ void db2010_nor_init(DB2010Nor *n, MemoryRegion *mr, uint8_t *known, const char *name, Object *owner);
+ void db2010_nor_reset(DB2010Nor *n);
++void db2010_nor_sync_views(DB2010Nor *n);
+ void db2010_nor_map_unknown(DB2010Nor *n, Object *owner);
+ const char *db2010_nor_read(DB2010Nor *n, uint32_t address, unsigned size,
+                            uint32_t *value, uint32_t *fault_address);
+diff --git a/hw/arm/db2010-observe.c b/hw/arm/db2010-observe.c
+index 92c6a4bc69..43fbab33e9 100644
+--- a/hw/arm/db2010-observe.c
++++ b/hw/arm/db2010-observe.c
+@@ -1,4 +1,5 @@
+ #include "qemu/osdep.h"
++#include "exec/icount.h"
+ #include "hw/core/clock.h"
+ #include "qemu/timer.h"
+ #include "db2010-internal.h"
+@@ -13,7 +14,7 @@ void collect_progress(CPUState *cpu, run_on_cpu_data data)
+     p->cpu_hz = s->syscon->cpu_hz;
+     p->pc = s->instruction_pc;
+     memcpy(p->uart_bytes, s->uart_port->uart_bytes, sizeof(p->uart_bytes));
+-    p->lcd_frames = s->display->display_frame_count;
++    p->lcd_frames = s->display->panel->w810 ? s->display->panel->w810_frames : s->display->display_frame_count;
+     p->timer_ticks = s->has_timer ? s->timer->state.last_cycles : 0;
+     p->timer_irqs = s->has_timer ? s->timer->state.irqs : 0;
+     p->wfi_waits = s->wfi_waits; p->idle_ticks = s->timer->state.idle_cycles;
+@@ -116,7 +117,7 @@ char *get_snapshot(Object *obj, Error **errp)
+     else { qdict_put_null(snapshot, "cpu_hz"); }
+     dbsys_export(s->syscon, snapshot);
+     qdict_put_str(snapshot, "timing_profile", "qemu-virtual-v1");
+-    qdict_put_int(snapshot, "icount_shift", 6);
++    qdict_put_int(snapshot, "icount_shift", ctz64(icount_to_ns(1)));
+     qdict_put_int(snapshot, "timer1_hz", clock_get_hz(s->timer->clock));
+     qdict_put_int(snapshot, "rtc_hz", clock_get_hz(s->rtc->clock));
+     if (s->has_f500_port) { qdict_put(snapshot, "f500_command_port", dbfp_snapshot(s->f500_port)); }
+@@ -133,6 +134,18 @@ char *get_snapshot(Object *obj, Error **errp)
+     if (s->has_fa_transfer) {
+         qdict_put(snapshot, "fa_transfer", dbfa_snapshot(s->fa_transfer));
+     }
++    if (s->w810_kgen4_trace) {
++        QDict *k = qdict_new(); QList *words = qlist_new(), *chain = qlist_new();
++        qdict_put_str(k, "profile", "isolated-input-fifo-stop-before-transform");
++        qdict_put_bool(k, "transform_implemented", false);
++        qdict_put_bool(k, "completion_returned", false);
++        qdict_put_int(k, "mode", s->kgen4_mode); qdict_put_int(k, "phase", s->kgen4_phase);
++        qdict_put_int(k, "seed", s->kgen4_seed);
++        for (unsigned j = 0; j < s->kgen4_words; j++) { qlist_append_int(words, s->kgen4_input[j]); }
++        for (unsigned j = 0; j < s->kgen4_chain_words; j++) { qlist_append_int(chain, s->kgen4_chain[j]); }
++        qdict_put(k, "input_words", words); qdict_put(k, "import_words", chain);
++        qdict_put(snapshot, "w810_kgen4_trace", k);
++    }
+     if (s->synthetic_etx) {
+         QDict *etx = qdict_new();
+         qdict_put_str(etx, "profile", "gdfs-static-8040-status-success");
+@@ -186,8 +199,17 @@ char *get_snapshot(Object *obj, Error **errp)
+     if (s->bank->registers->len) { dbreg_export(s->bank, snapshot); }
+     if (s->bank->has_memorystick_slot) {
+         QDict *slot = qdict_new();
+-        qdict_put_str(slot, "profile", "gpio42-empty-slot");
+-        qdict_put_bool(slot, "card_present", false);
++        const DB2010Mstick *stick = &s->bank->mstick;
++        qdict_put_str(slot, "profile", stick->present ? "pro-card" : "gpio42-empty-slot");
++        qdict_put_bool(slot, "card_present", stick->present);
++        if (stick->present) {
++            qdict_put_bool(slot, "powered", stick->powered);
++            qdict_put_int(slot, "sectors", stick->sectors);
++            qdict_put_int(slot, "commands", stick->commands);
++            qdict_put_int(slot, "last_command", stick->last_command);
++            qdict_put_int(slot, "sectors_read", stick->sectors_read);
++            qdict_put_int(slot, "sectors_written", stick->sectors_written);
++        }
+         qdict_put_int(slot, "detect_port", 4);
+         qdict_put_int(slot, "detect_mask", 4);
+         qdict_put_bool(slot, "direction_sensitive", true);
+@@ -254,6 +276,16 @@ typedef struct DB2010DisplayObservation {
+     QDict *panel;
+ } DB2010DisplayObservation;
+ 
++static void append_hex(GString *text, const uint8_t *bytes, size_t count)
++{
++    static const char digits[] = "0123456789abcdef";
++    size_t at = text->len;
++    g_string_set_size(text, at + count * 2);
++    for (size_t i = 0; i < count; i++) {
++        text->str[at + i * 2] = digits[bytes[i] >> 4];
++        text->str[at + i * 2 + 1] = digits[bytes[i] & 15];
++    }
++}
+ static void collect_display(CPUState *cpu, run_on_cpu_data data)
+ {
+     DB2010DisplayObservation *observation = data.host_ptr;
+@@ -266,19 +298,23 @@ static void collect_display(CPUState *cpu, run_on_cpu_data data)
+     if (!frame && display->display_completed &&
+         display->display_pixels->len == DBPANEL_PIXELS * 2) {
+         single = g_string_sized_new(DBPANEL_PIXELS * 4);
+-        for (unsigned i = 0; i < display->display_pixels->len; i++) {
+-            g_string_append_printf(single, "%02x", display->display_pixels->data[i]);
+-        }
++        append_hex(single, display->display_pixels->data, display->display_pixels->len);
+         pixels = single->str;
+     }
+     unsigned known = frame && qdict_haskey(frame, "panel_known_pixels") ?
+         qdict_get_int(frame, "panel_known_pixels") :
+         (strlen(pixels) == DBPANEL_PIXELS * 4 ? DBPANEL_PIXELS : 0);
++    if (display->panel->w810 && display->panel->known_pixels == DBPANEL_PIXELS) {
++        if (single) { g_string_free(g_steal_pointer(&single), true); }
++        single = g_string_sized_new(DBPANEL_PIXELS * 4);
++        append_hex(single, display->panel->pixels, DBPANEL_PIXELS * 2);
++        pixels = single->str; known = DBPANEL_PIXELS;
++    }
+     qdict_put_int(panel, "width", 176);
+     qdict_put_int(panel, "height", 220);
+     qdict_put_str(panel, "pixel_format", "rgb565-be");
+     qdict_put_int(panel, "known_pixels", known);
+-    qdict_put_int(panel, "frames", frame ? display->display_frame_count : single ? 1 : 0);
++    qdict_put_int(panel, "frames", display->panel->w810 ? display->panel->w810_frames : frame ? display->display_frame_count : single ? 1 : 0);
+     qdict_put_int(panel, "completed", frame ? qdict_get_int(frame, "completed") : single ? display->display_completed : 0);
+     qdict_put_int(panel, "started", frame ? qdict_get_int(frame, "started") : single ? display->display_started : 0);
+     qdict_put_str(panel, "pixels_hex", known == DBPANEL_PIXELS ? pixels : "");
+@@ -324,6 +360,11 @@ void set_flash_byte_export(Object *obj, const char *value, Error **errp)
+         error_setg(errp, "db2010 flash export requires a stopped VM");
+         return;
+     }
++    if (s->has_nor && s->nor->uniform64) {
++        export_flash_bytes(value, "nor.bin", s->nor->array, s->nor->known,
++                           s->nor->size, 1, errp);
++        return;
++    }
+     if (!s->has_nor || !s->has_nand || !s->nand->main_enabled) {
+         error_setg(errp, "db2010 flash export requires NOR and NAND main storage");
+         return;
+diff --git a/hw/arm/db2010-panel.c b/hw/arm/db2010-panel.c
+index 2eef8da159..6d71fbf221 100644
+--- a/hw/arm/db2010-panel.c
++++ b/hw/arm/db2010-panel.c
+@@ -17,6 +17,51 @@ typedef struct DB2010PanelEvent {
+ static const char *dbpanel_dispatch(DB2010Panel *p, const DB2010PanelEvent *e);
+ const char *dbpanel_packet(DB2010Panel *p, DB2010Pdi *bus)
+ {
++    if (bus->config.w810_cold_latches) {
++        /* W810 native startup sets origin 15 00 00, end 75 AF DB and
++         * RAM write 5C, then loops 88 * 220 four-byte stores. Interpret
++         * each two native bytes as one RGB565 pixel; no cold pixels. */
++        p->w810 = true;
++        for (unsigned i=0;i<bus->state.packet_size;i++) {
++            uint8_t byte=bus->state.packet[i];
++            if (!bus->state.rs[i]) {
++                if (p->w810_half_pixel) { return "w810_panel_incomplete_pixel"; }
++                p->index=byte; p->index_known=DBPANEL_INDEX_KNOWN; p->w810_param_count=0;
++                if (byte==0x5c) {
++                    if (!p->w810_start_known || !p->w810_end_known ||
++                        p->w810_start_x>p->w810_end_x || p->w810_start_y>p->w810_end_y ||
++                        p->w810_end_x>=176 || p->w810_end_y>=220) { return "w810_panel_window_unknown"; }
++                    p->cursor=(p->w810_start_y<<8)|p->w810_start_x; p->cursor_known=true;
++                }
++            } else if (!p->index_known) { return "w810_panel_data_without_command"; }
++            else if (p->index==0x15 || p->index==0x75) {
++                bool start=p->index==0x15;
++                if (p->w810_param_count==0) {
++                    if (start) { p->w810_start_x=byte; p->w810_start_known=false; }
++                    else { p->w810_end_x=byte; p->w810_end_known=false; }
++                } else if (p->w810_param_count==1) {
++                    if (start) { p->w810_start_y=byte; p->w810_start_known=true; }
++                    else { p->w810_end_y=byte; p->w810_end_known=true; }
++                } else { return "w810_panel_window_parameters_unmodeled"; }
++                p->w810_param_count++;
++            } else if (p->index==0x5c) {
++                if (!p->cursor_known) { return "w810_panel_cursor_unknown"; }
++                if (!p->w810_half_pixel) { p->w810_hi=byte; p->w810_half_pixel=true; continue; }
++                unsigned x=p->cursor&255, y=p->cursor>>8, offset=y*176+x;
++                if (x>=176 || y>=220) { return "w810_panel_cursor_unmodeled"; }
++                p->pixels[2*offset]=p->w810_hi; p->pixels[2*offset+1]=byte;
++                if (!p->pixel_known[offset]) { p->pixel_known[offset]=1; p->known_pixels++; }
++                p->w810_half_pixel=false;
++                if (++x>p->w810_end_x) { x=p->w810_start_x;
++                    if (++y>p->w810_end_y) { y=p->w810_start_y; p->w810_frames++; }
++                }
++                p->cursor=(y<<8)|x;
++            }
++            /* Other initialization parameters are captured by the PDI transport.
++             * No response or side effect is invented for unknown commands. */
++        }
++        return NULL;
++    }
+     if (bus->state.packet_size % 2) { return "display_panel_packet_unmodeled"; }
+     for (unsigned i = 0; i < bus->state.packet_size; i += 2) {
+         if (bus->state.rs[i] != bus->state.rs[i + 1]) { return "display_panel_packet_unmodeled"; }
+@@ -30,6 +75,10 @@ const char *dbpanel_packet(DB2010Panel *p, DB2010Pdi *bus)
+ 
+ static const char *dbpanel_validate_dma(DB2010Panel *p, unsigned bytes)
+ {
++    if (p->w810) {
++        if (!p->cursor_known || p->index!=0x5c || p->cursor%2 || bytes<16 || bytes>DBPANEL_PIXELS*2 || bytes%16) return "w810_panel_dma_geometry_unmodeled";
++        return NULL;
++    }
+     /* Only the selected native profile is supported. Other entry modes,
+      * windows and pixel depths need separate evidence before accepting DMA. */
+     if (!p->known[3] || !p->known[0x44] || !p->known[0x45] ||
+@@ -54,7 +103,9 @@ static void dbpanel_stream_pixels(DB2010Panel *p, const uint8_t *data, unsigned
+         unsigned x = p->cursor & 255, y = p->cursor >> 8, offset = y * 176 + x;
+         memcpy(p->pixels + offset * 2, data + i, 2);
+         if (!p->pixel_known[offset]) { p->pixel_known[offset] = 1; p->known_pixels++; }
+-        if (++x == 176) { x = 0; if (++y == 220) { y = 0; } }
++        if (p->w810) {
++            if (++x>p->w810_end_x) { x=p->w810_start_x; if (++y>p->w810_end_y) { y=p->w810_start_y; p->w810_frames++; } }
++        } else if (++x == 176) { x = 0; if (++y == 220) { y = 0; } }
+         p->cursor = (y << 8) | x;
+     }
+ }
+diff --git a/hw/arm/db2010-panel.h b/hw/arm/db2010-panel.h
+index 3e12724eb7..e51bfaba01 100644
+--- a/hw/arm/db2010-panel.h
++++ b/hw/arm/db2010-panel.h
+@@ -14,6 +14,10 @@ typedef struct DB2010Panel {
+     DB2010PanelIndexState index_known;
+     uint8_t pixels[DBPANEL_PIXELS * 2], pixel_known[DBPANEL_PIXELS];
+     unsigned known_pixels;
++    bool w810, w810_start_known, w810_end_known, w810_half_pixel;
++    uint8_t w810_start_x, w810_start_y, w810_end_x, w810_end_y, w810_hi;
++    uint8_t w810_param_count;
++    unsigned w810_frames;
+ } DB2010Panel;
+ 
+ const char *dbpanel_packet(DB2010Panel *p, DB2010Pdi *bus);
+diff --git a/hw/arm/db2010-pdi.c b/hw/arm/db2010-pdi.c
+index bbfbc01ee0..46a2ced240 100644
+--- a/hw/arm/db2010-pdi.c
++++ b/hw/arm/db2010-pdi.c
+@@ -61,7 +61,26 @@ static const char *dbpdi_dma_program(DB2010Pdi *p, unsigned *packet_size, unsign
+         0x17,0x88,0,0,0x17,0x60,0x15,1,0x17,0xe0,0x17,0xe8,0x1f,0,0x1f,0x0d
+     };
+     unsigned slot = p->state.selector & 255;
++    if (p->config.w810_cold_latches) {
++        fprintf(stderr,"W810 DMA selector=%08x config=%08x control=%08x mask=%08x program=",p->state.selector,p->state.config,p->state.control,p->state.mask);
++        for (unsigned j=0;j<26;j++) fprintf(stderr,"%08x,",p->state.program[j]);
++        fprintf(stderr," data="); for (unsigned j=0;j<6;j++) fprintf(stderr,"%08x,",p->state.data[j]); fprintf(stderr,"\n");
++    }
+     if (!dbpdi_dma_write_selected(p)) { return "pdi_dma_selector_unmodeled"; }
++    if (p->config.w810_cold_latches) {
++        static const uint8_t w810_dma[] = {0x1f,0x1d,9,0,0x1f,0x20,0x90,0x99,0x1f,0x28,0x9c,0x99,
++            0x17,0x98,4,0,0x17,5,0x15,5,0x17,0xf8,0x13,0x80,0,0,
++            0x17,0x88,0,0,0x17,0x60,0x15,1,0x17,0xe0,0x17,0xe8,0x1f,0,0x1f,8};
++        for (unsigned i=0;i<sizeof(w810_dma);i++) {
++            unsigned j=slot+i, byte=(p->state.program[j/4]>>(8*(j%4)))&255;
++            if (i!=24 && i!=25 && i!=28 && i!=29 && byte!=w810_dma[i]) return "w810_pdi_dma_program_unmodeled";
++        }
++        unsigned blocks=p->state.program[(slot+24)/4]&0xffff;
++        unsigned repeat=p->state.program[(slot+28)/4]&0xffff;
++        if (!blocks || !repeat || (uint64_t)blocks*repeat>77440 || (blocks*repeat)%16) return "w810_pdi_dma_count_unmodeled";
++        if (p->state.control || (p->state.config!=0x180200 && !(p->config.repeat_frames && p->state.stop_commands && p->state.config==0x180208))) return "w810_pdi_dma_config_unmodeled";
++        *packet_size=4; *bytes=blocks*repeat; return NULL;
++    }
+     for (unsigned i = 0; i < sizeof(dma); i++) {
+         unsigned j = slot + i, byte = (p->state.program[j / 4] >> (8 * (j % 4))) & 255;
+         if (i != 24 && i != 25 && i != 28 && i != 29 && byte != dma[i]) {
+@@ -272,4 +291,7 @@ const char *dbpdi_access(DB2010Pdi *p, uint32_t address,
+ void dbpdi_reset(DB2010Pdi *d)
+ {
+     d->state = (DB2010PdiRuntime){0};
++    /* W810 packed-data startup uses read/modify/write before writing a full word.
++     * Explicit conditional cold zero on the six staging words and mask. */
++    if (d->config.w810_cold_latches) { d->state.data_known=0x3f; d->state.mask_known=true; }
+ }
+diff --git a/hw/arm/db2010-pdi.h b/hw/arm/db2010-pdi.h
+index c680d5bdda..418cf8b598 100644
+--- a/hw/arm/db2010-pdi.h
++++ b/hw/arm/db2010-pdi.h
+@@ -10,6 +10,7 @@ const DB2010RegMap *dbpdi_map(void);
+ typedef struct DB2010PdiConfig {
+     bool repeat_frames;
+     bool retained_latches;
++    bool w810_cold_latches;
+ } DB2010PdiConfig;
+ typedef enum DB2010PdiDmaState { DBPDI_DMA_IDLE = 0, DBPDI_DMA_ARMED = 1 } DB2010PdiDmaState;
+ typedef struct DB2010PdiRuntime {
+diff --git a/hw/arm/db2010-pmic.c b/hw/arm/db2010-pmic.c
+index 09a858569e..2619ad6ff7 100644
+--- a/hw/arm/db2010-pmic.c
++++ b/hw/arm/db2010-pmic.c
+@@ -33,6 +33,9 @@ void dbi_capture_write(DB2010I2c *t, uint8_t reg, uint8_t value)
+ 
+ bool dbi_extra_write_known(const DB2010I2c *t, unsigned reg, int value)
+ {
++    /* W810 register-order-independent digital write capture. No regulator,
++     * ADC, audio, IRQ or battery behavior is inferred from these writes. */
++    if (t->pmic->config.w810_polled_startup && reg<256) { return value<0 || value<=255; }
+     /* Original44910544 sub0 packs (request[8] & 0x38) | (request[9] & 3)
+      * into logical44/wireA0; sub1 writes zero. Store the software control
+      * fields only. No motor waveform, cold value, readback or IRQ is invented. */
+@@ -96,6 +99,12 @@ const char *dbpmic_polled_read(DB2010I2c *t)
+             return "i2c_polled_adc_input_unknown";
+         }
+         t->state.received = t->pmic->config.polled_adc_value;
++    } else if (t->pmic->config.w810_polled_startup && t->state.reg == 0xb0) {
++        /* W810 polls B0 before the W800-style initialization write: explicit
++         * cold-zero register latch, not a measured analog/reset state. */
++        t->state.received = t->pmic->state.last_known[0xb0] ? t->pmic->state.last_value[0xb0] : 0;
++    } else if (t->pmic->config.w810_polled_startup && t->pmic->state.last_known[t->state.reg]) {
++        t->state.received = t->pmic->state.last_value[t->state.reg];
+     } else {
+         return "i2c_slave_register_unmodeled";
+     }
+@@ -106,7 +115,7 @@ const char *dbpmic_polled_write(DB2010I2c *t, int byte)
+ {
+     if (!t->pmic->config.capture_writes || t->state.slave != 0x4a ||
+         !((t->state.reg == 0xb0 && byte == 0) ||
+-          (t->state.reg == 0xb1 && byte == 0xaa) ||
++          (t->state.reg == 0xb1 && (byte == 0xaa || (t->pmic->config.w810_polled_startup && byte == 0xa0))) ||
+           (t->pmic->config.polled_startup_adc &&
+            t->state.reg == 0x70 && byte == 0x6a))) {
+         return "i2c_slave_register_write_unmodeled";
+@@ -189,7 +198,23 @@ static const char *dbpmic_receive(DB2010I2c *t, uint64_t now,
+         (t->pmic->state.status_reads == 2 && !t->pmic->config.power_known)) {
+         return "i2c_async_power_input_unknown";
+     }
+-    if (t->pmic->state.extra_active && t->pmic->state.extra_read) {
++    if (t->pmic->config.w810_polled_startup && t->pmic->state.extra_active && t->pmic->state.extra_read) {
++        unsigned reg=t->pmic->state.extra_reg;
++        int val=-1;
++        if (reg==0x21 || reg==0x22) { if (t->pmic->config.status_input_known[reg-0x21]) val=t->pmic->config.status_input[reg-0x21]; }
++        else if (reg==0x23 && t->pmic->config.power_known) val=t->pmic->config.power_value;
++        else if (reg==0x71 && t->pmic->config.sampled_battery_known) val=t->pmic->config.sampled_battery_value;
++        else if (t->pmic->state.last_known[reg]) val=t->pmic->state.last_value[reg];
++        else {
++            int n=dbi_extra_read_index(t,reg);
++            if (n>=0 && t->pmic->config.extra_read_kind[n]==1) val=t->pmic->config.extra_read_value[n];
++            for (unsigned j=0; val<0 && j<t->pmic->config.register_read_count; j++) {
++                if (t->pmic->config.read_reg[j]==reg && t->pmic->config.read_kind[j]==1) val=t->pmic->config.read_value[j];
++            }
++        }
++        if (val<0) { fprintf(stderr,"W810 PMIC unmodeled read reg %02x\n",reg); return "w810_pmic_read_unknown"; }
++        t->state.received=val;
++    } else if (t->pmic->state.extra_active && t->pmic->state.extra_read) {
+         int n = dbi_extra_read_index(t, t->pmic->state.extra_reg);
+         if (n < 0 || !t->pmic->config.extra_read_kind[n]) { return "i2c_extra_read_input_unknown"; }
+         if (t->pmic->state.extra_reg == 0x71 &&
+@@ -331,7 +356,13 @@ static const char *dbpmic_transmit_phase(DB2010I2c *t,
+     uint32_t *value = e->value;
+     uint64_t now = e->now;
+ 
+-    unsigned expected = dbpmic_expected_byte(t, followup, next, read_status);
++    if (t->pmic->config.w810_polled_startup && t->state.peer_step==DBI_PEER_FIRST_BYTE_READY && off==0 && t->state.staged<0 && *value<=255) {
++        t->pmic->state.extra_active=DBPMIC_INDEPENDENT;
++        t->pmic->state.extra_read=DBPMIC_READ; /* DATA selects write; repeated START selects read. */
++        t->pmic->state.extra_reg=*value;
++    }
++    unsigned expected = t->pmic->config.w810_polled_startup && t->state.peer_step==DBI_PEER_FIRST_BYTE_READY && t->pmic->state.extra_active ? t->pmic->state.extra_reg :
++        (t->pmic->config.w810_polled_startup && t->state.peer_step==DBI_PEER_DATA_READY && t->pmic->state.extra_active ? 0 : dbpmic_expected_byte(t, followup, next, read_status));
+     if (t->state.peer_step == DBI_PEER_FIRST_BYTE_READY &&
+         t->pmic->state.extra_active) {
+         expected = t->pmic->state.extra_reg;
+@@ -442,6 +473,13 @@ static const char *dbpmic_wire_phase(DB2010I2c *t,
+ 
+ static const char *dbpmic_request(DB2010I2c *t, const DB2010PmicEvent *e)
+ {
++    if (t->pmic->config.w810_polled_startup) {
++        const char *fault=dbpmic_select_client(t,e->off,e->value,false,0);
++        if (fault) return fault;
++        bool reading=t->pmic->state.extra_active && t->pmic->state.extra_read;
++        if (reading) { bool handled; fault=dbpmic_read_phase(t,e,false,0,&handled); if (handled) return fault; }
++        return dbpmic_wire_phase(t,e,false,0,reading);
++    }
+     unsigned limit = t->pmic->config.complete_power_init ? ARRAY_SIZE(regs) : 2;
+     bool followup = t->pmic->config.followup_count && t->pmic->state.power_writes >= limit &&
+         t->pmic->state.register_reads >= t->pmic->config.register_read_count;
+diff --git a/hw/arm/db2010-pmic.h b/hw/arm/db2010-pmic.h
+index 59271de367..42da6005fe 100644
+--- a/hw/arm/db2010-pmic.h
++++ b/hw/arm/db2010-pmic.h
+@@ -6,6 +6,7 @@
+ typedef struct DB2010I2c DB2010I2c;
+ typedef struct DB2010PmicConfig {
+     bool power_known;
++    bool w810_polled_startup;
+     bool capture_writes;
+     bool capture_async_power;
+     bool complete_power_init;
+diff --git a/hw/arm/db2010-qom-board.c b/hw/arm/db2010-qom-board.c
+index b15b5947bb..2d9c362a04 100644
+--- a/hw/arm/db2010-qom-board.c
++++ b/hw/arm/db2010-qom-board.c
+@@ -43,7 +43,7 @@ static DB2010DeviceId owner_device(DB2010MachineState *s, DB2010Owner *owner)
+ {
+     /* Registration is by contract handler, never a second address decoder. */
+     static const struct { DB2010AccessFn access; DB2010DeviceId id; } bindings[] = {
+-        {dbkey_access, DBDEV_KEYPAD}, {dbsim_access, DBDEV_SIMIF},
++        {dbms_access, DBDEV_BANK}, {dbkey_access, DBDEV_KEYPAD}, {dbsim_access, DBDEV_SIMIF},
+         {dbsys_access, DBDEV_SYSCON},
+         {db2010_bank_access, DBDEV_BANK}, {db2010_power_access, DBDEV_POWER},
+         {db2010_startup_access, DBDEV_STARTUP}, {db2010_uart_access, DBDEV_UART},
+@@ -56,6 +56,10 @@ static DB2010DeviceId owner_device(DB2010MachineState *s, DB2010Owner *owner)
+         {db2010_mailbox_access, DBDEV_FA}, {dbfa_bus_access, DBDEV_FA_TRANSFER},
+         {db2010_peer_access, DBDEV_DSP}, {db2010_peer_rx_access, DBDEV_DSP},
+     };
++    if (owner->access == w810_edsp_access ||
++        owner->access == w810_kgen4_trace_access ||
++        owner->access == w810_kgen4_probe_access ||
++        owner->access == w810_kgen4_engine_access) { return DBDEV_BANK; }
+     if (owner->access == dbfp_bus_access) {
+         return owner->opaque == s->f500_port ? DBDEV_F500_PRIMARY : DBDEV_F500_AUXILIARY;
+     }
+@@ -105,6 +109,10 @@ void db2010_qom_connect(DB2010MachineState *s)
+     s->uart_port->bluetooth_irq = db2010_device_level_signal(s->devices[DBDEV_UART], 0);
+     db2010_device_connect_irq(s->devices[DBDEV_UART], 1, timer, DBIRQ_DATA_UART);
+     s->uart_port->data_irq = db2010_device_level_signal(s->devices[DBDEV_UART], 1);
++    static DB2010IrqInput stick;
++    stick = (DB2010IrqInput){s->timer, DBIRQ_MSTICK};
++    s->bank->mstick.irq = (DB2010Signal){&stick, dbtimer_input};
++    dbms_connect(&s->bank->mstick);
+     s->simif->rx_irq = db2010_device_signal(s->devices[DBDEV_SIMIF], 0);
+     s->simif->tx_irq = db2010_device_signal(s->devices[DBDEV_SIMIF], 1);
+     s->rtc->irq = db2010_device_signal(s->devices[DBDEV_RTC], 0);
+diff --git a/hw/arm/db2010-register-bank.c b/hw/arm/db2010-register-bank.c
+index 447c5d3e04..a390f89c07 100644
+--- a/hw/arm/db2010-register-bank.c
++++ b/hw/arm/db2010-register-bank.c
+@@ -1,6 +1,9 @@
+ /* Unidentified exact register bank; identities are deliberately not inferred.
+  * SPDX-License-Identifier: GPL-2.0-or-later */
+ #include "qemu/osdep.h"
++#include "qemu/error-report.h"
++#include "hw/core/cpu.h"
++#include "target/arm/cpu.h"
+ #include "db2010-components.h"
+ #include "qobject/qdict.h"
+ #include "qobject/qlist.h"
+@@ -48,7 +51,7 @@ static const char *bank_action(void *opaque, const DB2010DecodedAccess *d,
+         }
+         if (s->has_memorystick_slot && a->address == 0xf9000028) {
+             DB2010Register *direction = dbreg_find(s, 0xf900002a);
+-            if (!(direction->value & 4)) { a->value |= 4; }
++            if (!(direction->value & 4)) { a->value = (a->value & ~4u) | (s->mstick.present ? 0 : 4); }
+         }
+         if (r->f500_lowbyte_alias && a->size == 1) { a->value &= 255; }
+         return NULL;
+@@ -68,6 +71,13 @@ static const char *bank_action(void *opaque, const DB2010DecodedAccess *d,
+             .count = r->allowed_writes->len,
+             .fault = "device_register_command_unmodeled"};
+         const char *fault = db2010_reg_value_check(&constraint, value);
++        if (fault && getenv("W810_MMIO_LATCH")) {
++            static unsigned count;
++            if (a->commit && count++ < 200) {
++                error_report("W810_VALUE addr=%#x val=%#x pc=%#x", a->address, value, a->pc);
++            }
++            fault = NULL;
++        }
+         if (fault) { return fault; }
+     }
+     if (!a->commit) { return NULL; }
+@@ -79,6 +89,7 @@ static const char *bank_action(void *opaque, const DB2010DecodedAccess *d,
+         r->known_mask = UINT32_MAX >> (8 * (4 - r->width));
+     }
+     if (s->has_f500 && a->address == 0xf500081c) { s->f500_commands++; }
++    if (a->address == 0xf900001e) { dbms_power(&s->mstick, r->value & 0x10); }
+     if (s->timer != NULL) {
+         dbtimer_observe(s->timer, a->address, r->value);
+         dbtimer_update_irq(s->timer);
+@@ -105,13 +116,55 @@ const DB2010RegMap *dbreg_map(DB2010Register *r)
+     return &r->map;
+ }
+ 
++/* Разведка: неизвестный регистр как байтовая ячейка памяти. */
++static const char *bank_latch(DB2010Access *a)
++{
++    static int on = -1;
++    static GHashTable *bytes, *seen;
++    if (on < 0) {
++        on = getenv("W810_MMIO_LATCH") != NULL;
++        bytes = g_hash_table_new(NULL, NULL);
++        seen = g_hash_table_new(NULL, NULL);
++    }
++    if (!on) { return "device_register_access_unmodeled"; }
++    if (!a->write) {
++        a->value = 0;
++        for (unsigned i = 0; i < a->size; i++) {
++            a->value |= GPOINTER_TO_UINT(g_hash_table_lookup(bytes,
++                GUINT_TO_POINTER(a->address + i))) << (8 * i);
++        }
++    } else if (a->commit) {
++        for (unsigned i = 0; i < a->size; i++) {
++            g_hash_table_insert(bytes, GUINT_TO_POINTER(a->address + i),
++                                GUINT_TO_POINTER((a->value >> (8 * i)) & 255));
++        }
++    }
++    if (a->commit && g_hash_table_add(seen,
++            (gpointer)(uintptr_t)(((uint64_t)a->address << 1) | a->write))) {
++        error_report("W810_LATCH %s addr=%#x size=%u val=%#x pc=%#x",
++                     a->write ? "w" : "r", a->address, a->size, a->value, a->pc);
++    }
++    return NULL;
++}
++
+ const char *db2010_bank_access(void *opaque, DB2010Access *a)
+ {
+     DB2010Register *r = dbreg_find(opaque, a->address);
+-    if (!r) { return "device_register_access_unmodeled"; }
++    if (getenv("W810_TRACE") && a->address >= 0xf9050000 && a->address <= 0xf90500ff) {
++        CPUState *cs = qemu_get_cpu(0);
++        uint32_t pc = cs ? (uint32_t)cpu_env(cs)->regs[15] : 0;
++        error_report("W810_BANK %s addr=%#x size=%u val=%#x pc=%#x",
++                     a->write ? "w" : "r", (unsigned)a->address, a->size,
++                     (unsigned)a->value, pc);
++    }
++    if (!r) { return bank_latch(a); }
+     DB2010DecodedAccess d;
+     const char *fault = db2010_reg_decode(dbreg_map(r), a, &d);
+     if (!fault) { fault = db2010_reg_execute(opaque, &d, a); }
++    if (getenv("W810_TRACE") && a->address >= 0xf9050000 && a->address <= 0xf9050064) {
++        error_report("W810_BANK_RET addr=%#x val=%#x fault=%s", (unsigned)a->address,
++                     (unsigned)a->value, fault ? fault : "ok");
++    }
+     return fault;
+ }
+ 
+diff --git a/hw/arm/db2010-research.c b/hw/arm/db2010-research.c
+index 06e0553594..7a20be661f 100644
+--- a/hw/arm/db2010-research.c
++++ b/hw/arm/db2010-research.c
+@@ -100,11 +100,249 @@ void timer_wfi(void *opaque, CPUARMState *env, unsigned size)
+  * BLX executes normally; no ROM bytes are supplied or executed. Only the selected
+  * 8040 entries and their original MAIN return sites are accepted.
+  * Latest state lives in guest RAM; there is no growing transaction history. */
++/* W810 R4DB005: extracted process descriptors; diagnostic only. */
++static const uint32_t w810_proc_filter[] = {
++    0x00004010u, 0x04000010u, 0x04004000u, 0x00000000u, 0x11500100u, 0x10004100u, 0x40000040u, 0x04100000u,
++    0x00000004u, 0x00000110u, 0x01040000u, 0x00010001u, 0x00004100u, 0x05001000u, 0x00010000u, 0x00140000u,
++    0x01411010u, 0x10000051u, 0x01000040u, 0x00001001u, 0x10100101u, 0x00400040u, 0x00100441u, 0x01040104u,
++    0x44005400u, 0x50000050u, 0x00000004u, 0x50000040u, 0x10000000u, 0x00000400u, 0x44001044u, 0x00400000u,
++    0x04040000u, 0x00000000u, 0x00105000u, 0x00400040u, 0x10100000u, 0x54000000u, 0x00000001u, 0x01000000u,
++    0x00000001u, 0x00000404u, 0x40004000u, 0x00010010u, 0x00000014u, 0x10000400u, 0x00001000u, 0x00000000u,
++    0x00140110u, 0x00000004u, 0x04000010u, 0x00041400u, 0x40010014u, 0x10040105u, 0x00010000u, 0x00140004u,
++    0x05000100u, 0x00000000u, 0x11000451u, 0x10000004u, 0x04040440u, 0x04000014u, 0x10000000u, 0x04401004u
++};
++static bool w810_proc_seen[159];
++static void w810_trace_process(DB2010MachineState *s, uint32_t pc)
++{
++    unsigned h = (pc >> 1) & 2047;
++    if (!(w810_proc_filter[h >> 5] & (1u << (h & 31)))) { return; }
++    unsigned i; const char *name;
++    switch (pc) {
++    case 0x44c85370: i = 0; name = "ICA_Process"; break;
++    case 0x4497948c: i = 1; name = "Channels_Process"; break;
++    case 0x44b28408: i = 2; name = "AT"; break;
++    case 0x44df261c: i = 3; name = "TIP_Proc"; break;
++    case 0x44d5278c: i = 4; name = "Resolv_Proc"; break;
++    case 0x44c0cb04: i = 5; name = "DHCPC_Proc"; break;
++    case 0x44c0d250: i = 6; name = "DHCPS_Proc"; break;
++    case 0x44df1f34: i = 7; name = "SystemControlProcess"; break;
++    case 0x44a4789c: i = 8; name = "Prototype_Start_Process"; break;
++    case 0x44d37a54: i = 9; name = "PrintProcess"; break;
++    case 0x44ad7f74: i = 10; name = "TimerProcess"; break;
++    case 0x44ad009c: i = 11; name = "TaskSupervisorProcess"; break;
++    case 0x449666f8: i = 12; name = "alive"; break;
++    case 0x44a24048: i = 13; name = "PH_Control_Process"; break;
++    case 0x44cd4d78: i = 14; name = "MPH_High_Priority_Process"; break;
++    case 0x44c0f634: i = 15; name = "T200_Process"; break;
++    case 0x44c11250: i = 16; name = "DL3_T200_Process"; break;
++    case 0x44c0d2b0: i = 17; name = "DL_Process"; break;
++    case 0x44c0f784: i = 18; name = "DL3_Process"; break;
++    case 0x44cdce34: i = 19; name = "MPH_Process"; break;
++    case 0x44d57de4: i = 20; name = "RLC_Uplink_Process"; break;
++    case 0x44d79de8: i = 21; name = "RR_Process"; break;
++    case 0x44d5531c: i = 22; name = "RLC_TIMER_T3192_Process"; break;
++    case 0x44caa2e0: i = 23; name = "LLC_Dummy_Process"; break;
++    case 0x44cd5dc4: i = 24; name = "MPH_Low_Priority_Process"; break;
++    case 0x44ca7678: i = 25; name = "LLC_Process"; break;
++    case 0x44caa5c4: i = 26; name = "LL3_Process"; break;
++    case 0x44caa5d0: i = 27; name = "LL5_Process"; break;
++    case 0x44ca9580: i = 28; name = "LLSMS_Process"; break;
++    case 0x44caa5e4: i = 29; name = "LL9_Process"; break;
++    case 0x44caa5f0: i = 30; name = "LL11_Process"; break;
++    case 0x44e0f408: i = 31; name = "XX_Process"; break;
++    case 0x44d53c28: i = 32; name = "RH_Process"; break;
++    case 0x44df1fb8: i = 33; name = "Test_Process"; break;
++    case 0x44cb68a8: i = 34; name = "MM_Process"; break;
++    case 0x44cbc110: i = 35; name = "MMM_Process"; break;
++    case 0x44c51b08: i = 36; name = "GMM_Process"; break;
++    case 0x44b802c0: i = 37; name = "CC_0_Process"; break;
++    case 0x44b80310: i = 38; name = "CC_1_Process"; break;
++    case 0x44b80358: i = 39; name = "CC_2_Process"; break;
++    case 0x44b803a0: i = 40; name = "CC_3_Process"; break;
++    case 0x44b803e8: i = 41; name = "CC_4_Process"; break;
++    case 0x44b80430: i = 42; name = "CC_5_Process"; break;
++    case 0x44b80478: i = 43; name = "CC_6_Process"; break;
++    case 0x44b804c0: i = 44; name = "CC_7_Process"; break;
++    case 0x44b94d20: i = 45; name = "CCS_Process"; break;
++    case 0x44dbd130: i = 46; name = "SL_Process"; break;
++    case 0x44cf79f0: i = 47; name = "NTCSD_Process"; break;
++    case 0x44a24684: i = 48; name = "RLink_Process"; break;
++    case 0x44abac08: i = 49; name = "SNDCP_Process"; break;
++    case 0x44dc9614: i = 50; name = "SS_Process"; break;
++    case 0x44b60eb8: i = 51; name = "CallMeter_Process"; break;
++    case 0x44dc154c: i = 52; name = "SMC_MO_1_Process"; break;
++    case 0x44dc1618: i = 53; name = "SMC_MO_2_Process"; break;
++    case 0x44dc16cc: i = 54; name = "SMC_MT_Process"; break;
++    case 0x44dc1d3c: i = 55; name = "SMR_MO_Process"; break;
++    case 0x44dc1cb4: i = 56; name = "SMR_MT_Process"; break;
++    case 0x44b69ce4: i = 57; name = "CB_Process"; break;
++    case 0x44d53d44: i = 58; name = "RLC_Downlink_Process"; break;
++    case 0x44c638ec: i = 59; name = "HW_ChannelEncoder_Done_Process"; break;
++    case 0x44c66008: i = 60; name = "HW_ChannelDecoder_Done_Process"; break;
++    case 0x44c66974: i = 61; name = "HW_CHD2_Done_Process"; break;
++    case 0x44c66978: i = 62; name = "HW_CHD3_Done_Process"; break;
++    case 0x44c6697c: i = 63; name = "HW_CHD4_Done_Process"; break;
++    case 0x44d8eb78: i = 64; name = "TIMGEN_INT_3_Process"; break;
++    case 0x44a24e10: i = 65; name = "PH_DispatcherProcess"; break;
++    case 0x44a225c4: i = 66; name = "PH_Process"; break;
++    case 0x44c68f48: i = 67; name = "LLC_HW_CRYPTO_INT_Process"; break;
++    case 0x44c68f24: i = 68; name = "LLC_HW_CRC24_INT_Process"; break;
++    case 0x44a92f14: i = 69; name = "RRT_Startup_func"; break;
++    case 0x44a93d50: i = 70; name = "SM_Timer_PT"; break;
++    case 0x44a91a9c: i = 71; name = "UMTS_RRT_Main_PT"; break;
++    case 0x44dfc8cc: i = 72; name = "WAS_Process"; break;
++    case 0x449a9150: i = 73; name = "FIFOProcess"; break;
++    case 0x44c45fd8: i = 74; name = "FSU_Process"; break;
++    case 0x45074ff4: i = 75; name = "GDFS_ServerProcess"; break;
++    case 0x45075f44: i = 76; name = "GDFS_WriteProcess"; break;
++    case 0x45072834: i = 77; name = "GDFS_EraseProcess"; break;
++    case 0x44ca6248: i = 78; name = "USERIO_Process"; break;
++    case 0x44d2bef8: i = 79; name = "KEYPAD_INT_Process"; break;
++    case 0x44d2bcb4: i = 80; name = "JOGDIAL_INT_Process"; break;
++    case 0x449e1a44: i = 81; name = "TIME_Process"; break;
++    case 0x44d23ec4: i = 82; name = "GPIO_Process"; break;
++    case 0x449e7e30: i = 83; name = "MemStick_Detect"; break;
++    case 0x44a19648: i = 84; name = "I2C_Process"; break;
++    case 0x44a19ac8: i = 85; name = "I2C_INT_Process"; break;
++    case 0x44d2942c: i = 86; name = "PD_MIXSIG_Process"; break;
++    case 0x44ca4ae0: i = 87; name = "HAL_SYSPWR_Process"; break;
++    case 0x44ca3798: i = 88; name = "HAL_Battery_Process"; break;
++    case 0x44b427b4: i = 89; name = "BATTMGR_Process"; break;
++    case 0x44e02448: i = 90; name = "WAP_Stack_Process"; break;
++    case 0x44e0c5a8: i = 91; name = "WAP_Security_Process"; break;
++    case 0x44c56b54: i = 92; name = "GraphicsServer_Process"; break;
++    case 0x44a904d8: i = 93; name = "Router_Process"; break;
++    case 0x44df3abc: i = 94; name = "UIServer_Process"; break;
++    case 0x44df163c: i = 95; name = "SwbpProcess"; break;
++    case 0x4497d440: i = 96; name = "ComponentManagerProcess"; break;
++    case 0x44d8ec10: i = 97; name = "MW_ServiceMgrProcess"; break;
++    case 0x44cf3500: i = 98; name = "NemCtrlProcess"; break;
++    case 0x44cf2f34: i = 99; name = "NemAdminProcess"; break;
++    case 0x4497e204: i = 100; name = "LoadModuleStarterProcess"; break;
++    case 0x44b1a754: i = 101; name = "MW_AppAdminProcess"; break;
++    case 0x44b2212c: i = 102; name = "MW_AppCtrlProcess"; break;
++    case 0x44d89d08: i = 103; name = "MW_SamProcess"; break;
++    case 0x449baf34: i = 104; name = "IDBGSRV_Process"; break;
++    case 0x44b42fec: i = 105; name = "BT_Ctrl"; break;
++    case 0x44c2cc44: i = 106; name = "EBT_StackProcess"; break;
++    case 0x449cf178: i = 107; name = "IrLAP"; break;
++    case 0x449dae88: i = 108; name = "IrLMP"; break;
++    case 0x44d85b98: i = 109; name = "RTSP"; break;
++    case 0x44daceb0: i = 110; name = "SIP"; break;
++    case 0x44d810b4: i = 111; name = "RTP_Ctrl"; break;
++    case 0x44d7e1e8: i = 112; name = "RS232_Process"; break;
++    case 0x44df9d40: i = 113; name = "USB_Process"; break;
++    case 0x449a4418: i = 114; name = "EILD_LLRS232_LLDebug_Driver_Process"; break;
++    case 0x44c40824: i = 115; name = "EILD_HCITL_Driver_Process"; break;
++    case 0x449a5128: i = 116; name = "EILD_LLIrDA_Driver_Process"; break;
++    case 0x44c4356c: i = 117; name = "EIPD_UART_Process"; break;
++    case 0x44cfd510: i = 118; name = "PAS_Process"; break;
++    case 0x44b3fcd4: i = 119; name = "BAS_Process"; break;
++    case 0x44a05d04: i = 120; name = "OBEX_Process"; break;
++    case 0x449ed738: i = 121; name = "MMA_Process"; break;
++    case 0x449bf67c: i = 122; name = "ImageServer_Process"; break;
++    case 0x44974e80: i = 123; name = "CameraServer_Process"; break;
++    case 0x4499e138: i = 124; name = "DRM_Process"; break;
++    case 0x4499e538: i = 125; name = "DRM_PRS_Process"; break;
++    case 0x44af21bc: i = 126; name = "VID_Process"; break;
++    case 0x44afc44c: i = 127; name = "VIE_EncoderProcess"; break;
++    case 0x44d9158c: i = 128; name = "UICC_Master_Process"; break;
++    case 0x44aade8c: i = 129; name = "UICC_Slave_Process"; break;
++    case 0x44d98fc4: i = 130; name = "SAT_Process"; break;
++    case 0x44a9fda0: i = 131; name = "ICC_Manager_0_Process"; break;
++    case 0x449decd8: i = 132; name = "ICC_Reader_0_Process"; break;
++    case 0x44ce9420: i = 133; name = "MultimediaControl_Process"; break;
++    case 0x44984c88: i = 134; name = "DAT_Process"; break;
++    case 0x4496f980: i = 135; name = "AV_Player_Process"; break;
++    case 0x44b5e594: i = 136; name = "Buzzer_Player_Process"; break;
++    case 0x44964a00: i = 137; name = "AudioControl_Process"; break;
++    case 0x44a96528: i = 138; name = "SED_Process"; break;
++    case 0x44965928: i = 139; name = "AF_Process"; break;
++    case 0x449704b0: i = 140; name = "AVCR_Process"; break;
++    case 0x449a115c: i = 141; name = "DSP_Manager_Process"; break;
++    case 0x449687bc: i = 142; name = "ASR_Codec_Process"; break;
++    case 0x4499018c: i = 143; name = "DebugMux_Process"; break;
++    case 0x44a1d01c: i = 144; name = "PDH_Process"; break;
++    case 0x44d19f0c: i = 145; name = "PBS_Process"; break;
++    case 0x44dc7e94: i = 146; name = "SPBC_Process"; break;
++    case 0x44bb4938: i = 147; name = "CLKS_Process"; break;
++    case 0x44ce4074: i = 148; name = "MSG_Process"; break;
++    case 0x44b7ed64: i = 149; name = "CBS_Process"; break;
++    case 0x44a4164c: i = 150; name = "POSAPPL_Process"; break;
++    case 0x44ae07ec: i = 151; name = "TvpCommandHandler_ExecuteTask"; break;
++    case 0x44ade2a4: i = 152; name = "TvpIo_ReceiveTask"; break;
++    case 0x44ade3e4: i = 153; name = "TvpIo_TransmitTask"; break;
++    case 0x4497e898: i = 154; name = "COPS_Process"; break;
++    case 0x44cad374: i = 155; name = "IRQ_HandlerPdi"; break;
++    case 0x44adcc24: i = 156; name = "TupL2_Process"; break;
++    case 0x4414d1f4: i = 157; name = "ose_gzipvm"; break;
++    case 0x44c3e6fc: i = 158; name = "EDD_PHF_Process"; break;
++    default: return;
++    }
++    if (!w810_proc_seen[i]) {
++        w810_proc_seen[i] = true;
++        fprintf(stderr, "W810 process %" PRIu64 " %08x %s\n", s->count, pc, name);
++    }
++}
++
+ void guard_instruction(void *opaque, CPUARMState *env, uint32_t pc,
+                                unsigned size, uint32_t insn)
+ {
+     DB2010MachineState *s = opaque;
+     DB2010Region *r = find_region(s, pc, size);
++    if (s->has_nor && s->nor->uniform64 && (pc == 0x4558a194 || pc == 0x4558a1b8) &&
++        !s->omit_diagnostics) {
++        uint32_t addr = env->regs[13] + 4;
++        DB2010Region *msg = find_region(s, addr, 1);
++        if (msg && !msg->readonly && addr >= 0x4c000000 &&
++            addr < 0x4d000000) {
++            uint8_t *raw = memory_region_get_ram_ptr(msg->mr);
++            char line[161]; unsigned n = 0;
++            while (n < sizeof(line) - 1 && addr - msg->base + n < msg->size &&
++                   msg->known[addr - msg->base + n] &&
++                   raw[addr - msg->base + n] &&
++                   (g_ascii_isprint(raw[addr - msg->base + n]) ||
++                    raw[addr - msg->base + n] == '\n')) {
++                line[n] = raw[addr - msg->base + n]; n++;
++            }
++            line[n] = 0;
++            if (n > 5) { fprintf(stderr, "W810 guest log %08x: %s\n", env->regs[14], line); }
++        }
++    }
++    if (s->has_nor && s->nor->uniform64 && pc == 0x44d37208 &&
++        !s->omit_diagnostics) {
++        static uint32_t seen[2048];
++        static unsigned unique;
++        uint32_t addr = env->regs[0];
++        DB2010Region *msg = find_region(s, addr, 1);
++        bool duplicate = false;
++        for (unsigned j = 0; j < unique; j++) {
++            if (seen[j] == addr) { duplicate = true; break; }
++        }
++        if (!duplicate && unique < ARRAY_SIZE(seen) && msg && msg->readonly &&
++            addr >= 0x44140000 && addr < 0x45900000) {
++            uint8_t *raw = memory_region_get_ram_ptr(msg->mr);
++            char line[241]; unsigned n = 0;
++            while (n < sizeof(line) - 1 && addr - msg->base + n < msg->size &&
++                   msg->known[addr - msg->base + n] && raw[addr - msg->base + n] &&
++                   (g_ascii_isprint(raw[addr - msg->base + n]) ||
++                    raw[addr - msg->base + n] == '\n' ||
++                    raw[addr - msg->base + n] == '\r' ||
++                    raw[addr - msg->base + n] == '\t')) {
++                char c = raw[addr - msg->base + n];
++                line[n] = g_ascii_isprint(c) ? c : ' '; n++;
++            }
++            line[n] = 0;
++            if (n > 5) {
++                seen[unique++] = addr;
++                fprintf(stderr, "W810 print-format %" PRIu64 " %08x: %s\n",
++                        s->count, env->regs[14], line);
++            }
++        }
++    }
++    if (s->has_nor && s->nor->uniform64 && !s->omit_diagnostics) {
++        w810_trace_process(s, pc);
++    }
+     s->instruction_pc = pc;
+     unsigned i;
+     if (s->stop) {
+@@ -120,7 +358,7 @@ void guard_instruction(void *opaque, CPUARMState *env, uint32_t pc,
+     if (!r || !executable(s, pc, size)) {
+         db2010_stop(s, "fetch_outside_executable_bytes", pc, size);
+     }
+-    if (s->has_nor && pc >= 0x44000000 && pc < 0x46000000) {
++    if (s->has_nor && pc >= 0x44000000 && pc < DBNOR_BASE + s->nor->size) {
+         for (i = 0; i < size; i++) {
+             if (s->nor->part[(pc + i - 0x44000000) / 0x200000].mode != DBNOR_ARRAY) {
+                 db2010_stop(s, "nor_fetch_not_array", pc, size);
+diff --git a/hw/arm/db2010-reset.c b/hw/arm/db2010-reset.c
+index de188da5a2..bb762e0081 100644
+--- a/hw/arm/db2010-reset.c
++++ b/hw/arm/db2010-reset.c
+@@ -15,10 +15,14 @@ void db2010_reset(void *opaque)
+     s->kgen_last_context = 0; s->wfi_waits = 0;
+     s->sha_inits = s->sha_updates = s->sha_finals = s->sha_bytes = 0;
+     s->sha_last_context = 0;
++    s->kgen4_mode = s->kgen4_phase = s->kgen4_seed = s->kgen4_words = s->kgen4_chain_words = 0;
++    memset(s->kgen4_chain, 0, sizeof(s->kgen4_chain));
++    memset(s->kgen4_input, 0, sizeof(s->kgen4_input));
+     s->etx_calls = 0; s->etx_last_request = 0;
+     if (s->has_timer) { qobject_unref(s->irq_events); s->irq_events = qlist_new(); }
+     for (i = 0; i < s->regions->len; i++) {
+         DB2010Region *r = g_ptr_array_index(s->regions, i);
++        if (r->mirror) { continue; }
+         uint8_t *data = memory_region_get_ram_ptr(r->mr);
+         if (r->initial) {
+             memcpy(data, r->initial, r->size);
+diff --git a/hw/arm/db2010-rom.c b/hw/arm/db2010-rom.c
+index 8402ce4e7a..58765d0939 100644
+--- a/hw/arm/db2010-rom.c
++++ b/hw/arm/db2010-rom.c
+@@ -15,7 +15,16 @@ void synthetic_hash_api(DB2010MachineState *s, CPUARMState *env, uint32_t pc,
+     DB2010Region *r = find_region(s, address, 92);
+     DB2010Region *code = find_region(s, caller, 2);
+     uint8_t context[92], digest[20];
+-    if (!env->thumb || size != 2 || env->regs[14] != (caller + 2) + 1 ||
++    static int permissive = -1;
++    if (permissive < 0) { permissive = getenv("W810_ROM_PERMISSIVE") != NULL; }
++    if (permissive) {
++        /* Режим «эмуляции ROM»: ABI-контракт (r0 = контекст, thumb, 2 байта) проверяем,
++         * а конкретное место вызова и инструкцию — нет. */
++        if (!env->thumb || size != 2) {
++            db2010_stop(s, sha ? "synthetic_sha_caller_unmodeled"
++                               : "synthetic_kgen_caller_unmodeled", pc, size);
++        }
++    } else if (!env->thumb || size != 2 || env->regs[14] != (caller + 2) + 1 ||
+         env->regs[init ? 1 : final ? 2 : 3] != pc + 1 || !code ||
+         lduw_le_p((uint8_t *)memory_region_get_ram_ptr(code->mr) + caller - code->base) !=
+             (init ? 0x4788 : final ? 0x4790 : 0x4798)) {
+@@ -125,3 +134,187 @@ void synthetic_etx(DB2010MachineState *s, CPUARMState *env, uint32_t pc,
+     env->regs[0] = 0; env->regs[15] = env->regs[14] & ~1u;
+     cpu_loop_exit_noexc(CPU(s->cpu));
+ }
++
++/* Experimental mode4 input transport, with no crypto completion. Flow-control
++ * readiness is a capacity indication only; never set completion or return data.
++ * The VM must stop on the first attempt to observe the unknown transform. */
++const char *w810_kgen4_trace_access(void *opaque, DB2010Access *a)
++{
++    DB2010MachineState *s = opaque;
++    uint32_t off = a->address - 0xf9030000, v = a->value;
++    enum { SELECTED = 1, IMPORT_FIFO = 2, IMPORTED = 3, BLOCK_FIFO = 4, BLOCK_FULL = 5 };
++    if (a->size != 4 || (off & 3)) { return "kgen4_bad_width"; }
++    if (s->kgen4_phase == BLOCK_FULL) { return "kgen4_transform_unknown"; }
++    if (!a->write) {
++        if (off == 4) {
++            a->value = s->kgen4_phase == IMPORT_FIFO ? 0x80 :
++                       s->kgen4_phase == BLOCK_FIFO ? 0x100 : 0;
++            return NULL;
++        }
++        return "kgen4_read_unmodeled";
++    }
++    if (!s->kgen4_phase && off == 4 && v == 0) { return NULL; }
++    if (off == 0xc && v == 4 && !s->kgen4_phase) {
++        if (a->commit) { s->kgen4_mode = 4; s->kgen4_phase = SELECTED; }
++        return NULL;
++    }
++    if (s->kgen4_mode != 4) { return "kgen4_mode_unmodeled"; }
++    if (off == 0x10 && v == 0x80408040 && s->kgen4_phase == SELECTED && !s->kgen4_seed) {
++        if (a->commit) { s->kgen4_seed = v; }
++        return NULL;
++    }
++    if (off == 0 && v == 1 && s->kgen4_phase == SELECTED && s->kgen4_seed) {
++        if (a->commit) { s->kgen4_phase = BLOCK_FIFO; }
++        return NULL;
++    }
++    if (off == 0 && v == 0x10 && s->kgen4_phase == SELECTED && !s->kgen4_seed) {
++        if (a->commit) { s->kgen4_phase = IMPORT_FIFO; }
++        return NULL;
++    }
++    if (off == 0x14 && s->kgen4_phase == IMPORT_FIFO && s->kgen4_chain_words < 5) {
++        if (a->commit) {
++            s->kgen4_chain[s->kgen4_chain_words++] = v;
++            if (s->kgen4_chain_words == 5) { s->kgen4_phase = IMPORTED; }
++        }
++        return NULL;
++    }
++    if (off == 0 && v == 8 && s->kgen4_phase == IMPORTED) {
++        if (a->commit) { s->kgen4_phase = BLOCK_FIFO; }
++        return NULL;
++    }
++    if (off == 0x14 && s->kgen4_phase == BLOCK_FIFO && s->kgen4_words < 16) {
++        if (a->commit) {
++            s->kgen4_input[s->kgen4_words++] = v;
++            if (s->kgen4_words == 16) { s->kgen4_phase = BLOCK_FULL; }
++        }
++        return NULL;
++    }
++    return "kgen4_write_unmodeled";
++}
++
++/* Трассировочный режим: не исполняем ROM, а фиксируем вызов и возвращаемся. */
++void db2010_rom_trace(DB2010MachineState *s, CPUARMState *env, uint32_t pc, unsigned size)
++{
++    error_report("W810_ROM entry=%#x lr=%#x r0=%#x r1=%#x r2=%#x r3=%#x sp=%#x cpsr=%#x",
++                 pc, (unsigned)env->regs[14], (unsigned)env->regs[0],
++                 (unsigned)env->regs[1], (unsigned)env->regs[2],
++                 (unsigned)env->regs[3], (unsigned)env->regs[13],
++                 (unsigned)cpsr_read(env));
++    /* «Возврат» из ROM: продолжаем по адресу возврата. */
++    env->regs[15] = env->regs[14] & ~1u;
++}
++
++/* Зонд блока крипто-акселератора: логируем обращения, чтение отдаёт 0.
++ * Нужен, чтобы снять реальный протокол прошивки до реализации state machine. */
++bool w810_kg3_enabled(void)
++{
++    return getenv("W810_KG3_MODE") || getenv("W810_KG3_ENGINE") ||
++           getenv("W810_KG3_TRACE");
++}
++
++const char *w810_kgen4_probe_access(void *opaque, DB2010Access *a)
++{
++    /* Значение не зависит от того, включён ли лог. */
++    if (!a->write) { a->value = a->address == 0xf9030004 ? 0x181 : 0; }
++    static int on = -1;
++    if (on < 0) { on = getenv("W810_KG3_LOG") || getenv("W810_KG3_TRACE"); }
++    if (on) {
++        CPUState *cs = qemu_get_cpu(0);
++        uint32_t pc = cs ? (uint32_t)cpu_env(cs)->regs[15] : 0;
++        if (!a->write) {
++            uint32_t off = a->address - 0xf9030000;
++            a->value = (off == 4) ? 0x181 : 0;   /* «готов принять данные» */
++            error_report("W810_KG3 r off=%#x size=%u pc=%#x (->%#x)", (unsigned)off,
++                         a->size, pc, (unsigned)a->value);
++            return NULL;
++        }
++        error_report("W810_KG3 w off=%#x size=%u val=%#x pc=%#x", (unsigned)a->address,
++                     a->size, (unsigned)a->value, pc);
++    }
++    return NULL;
++}
++
++/* ---- Рабочая модель крипто-блока 0xF9030000 (ДОПУЩЕНИЕ) ----
++ * Протокол снят с прошивки: 0x0C=mode(4), 0x10=seed, 0x14=слово данных,
++ * 0x00=старт, 0x04=статус (бит 0 = готов), 0x18..0x28 = 5 слов результата.
++ * Алгоритм преобразования чипа неизвестен; здесь SHA-1 по (seed || данные).
++ * Это модель, а не воспроизведение железа. */
++static struct {
++    uint32_t mode, seed;
++    uint8_t data[512];
++    size_t len;
++    uint8_t digest[20];
++    bool done;
++} kg3 = { .mode = 0, .len = 0, .done = false };
++
++static void kg3_transform(void)
++{
++    uint8_t ctx[92];
++    dbk_init(ctx);
++    if (kg3.seed) {
++        uint8_t s[4] = { kg3.seed & 0xff, (kg3.seed >> 8) & 0xff,
++                         (kg3.seed >> 16) & 0xff, (kg3.seed >> 24) & 0xff };
++        dbk_update(ctx, s, sizeof(s));
++    }
++    if (kg3.len) { dbk_update(ctx, kg3.data, kg3.len); }
++    dbk_final(ctx, kg3.digest);
++    kg3.done = true;
++    /* FIFO опустошается после преобразования: прошивка грузит следующую порцию
++     * (например, сам дайджест) как новый вход. */
++    kg3.len = 0;
++}
++
++const char *w810_kgen4_engine_access(void *opaque, DB2010Access *a)
++{
++    uint32_t off = a->address - 0xf9030000;
++    bool trace = (getenv("W810_KG3_LOG") != NULL || getenv("W810_KG3_TRACE") != NULL);
++    CPUState *cs = qemu_get_cpu(0);
++    uint32_t pc = cs ? (uint32_t)cpu_env(cs)->regs[15] : 0;
++
++    if (trace) {
++        error_report("W810_KG3E %s off=%#x size=%u val=%#x pc=%#x",
++                     a->write ? "w" : "r", (unsigned)off, a->size,
++                     (unsigned)a->value, pc);
++    }
++    if (a->size != 4 || (off & 3)) { return "kgen3_bad_width"; }
++
++    if (!a->write) {
++        switch (off) {
++        case 0x04:
++            a->value = 0x181;           /* готов (бит 0 обязателен прошивке) */
++            return NULL;
++        case 0x18: case 0x1C: case 0x20: case 0x24: case 0x28: {
++            unsigned i = (off - 0x18) / 4;
++            a->value = ldl_le_p(kg3.digest + i * 4);
++            return NULL;
++        }
++        default:
++            a->value = 0;
++            return NULL;
++        }
++    }
++
++    switch (off) {
++    case 0x0C:
++        kg3.mode = a->value;
++        return NULL;
++    case 0x10:
++        kg3.seed = a->value;
++        return NULL;
++    case 0x14:
++        if (kg3.len + 4 <= sizeof(kg3.data)) {
++            stl_le_p(kg3.data + kg3.len, a->value);
++            kg3.len += 4;
++        }
++        return NULL;
++    case 0x00:
++        if (a->value == 1) {
++            if (kg3.len) { kg3_transform(); }
++            return NULL;
++        }
++        if (a->value == 0) { kg3.len = 0; kg3.done = false; return NULL; }
++        return "kgen3_start_unmodeled";
++    default:
++        return NULL;
++    }
++}
+diff --git a/hw/arm/db2010-rtc.c b/hw/arm/db2010-rtc.c
+index f0e55cbfa0..8af558f12a 100644
+--- a/hw/arm/db2010-rtc.c
++++ b/hw/arm/db2010-rtc.c
+@@ -1,5 +1,7 @@
+ /* Compiled DB2010 component. SPDX-License-Identifier: GPL-2.0-or-later */
+ #include "qemu/osdep.h"
++#include "hw/core/cpu.h"
++#include "target/arm/cpu.h"
+ #include "qemu/bswap.h"
+ #include "qobject/qdict.h"
+ #include "qobject/qlist.h"
+@@ -124,7 +126,22 @@ static const char *dbrtc_field(DB2010RtcAccessContext *ctx, unsigned offset,
+     if (offset == 0) { *value = (uint64_t)ticks & 255; return NULL; }
+     if (offset == 2) { *value = ((uint64_t)ticks >> 8) & 127; return NULL; }
+     if (offset == 20) { *value = t->state.control; return NULL; }
+-    if (offset == 30) { *value = t->config.status; return NULL; }
++    if (offset == 30) {
++        CPUState *cs = qemu_get_cpu(0);
++        uint32_t pc = cs ? (uint32_t)cpu_env(cs)->regs[15] : 0;
++        uint32_t incoming = (uint32_t)*value;
++        *value = t->config.status;
++        error_report("W810_RTC_STATUS %s incoming=%#x returns=%#x pc=%#x",
++                     write ? "write" : "read", incoming, (unsigned)*value, pc);
++        return NULL;
++    }
++    if (offset >= 0x28 && offset <= 0x3e) {
++        /* Допущение: регистры 0x28..0x3E блока RTC прошивка читает как «пустые».
++         * Точная семантика не документирована; если появятся проверки битов,
++         * по логу будет видно, какие значения ожидаются. */
++        *value = 0;
++        return NULL;
++    }
+     g_autoptr(GDateTime) epoch = g_date_time_new_utc(2000, 1, 1, 0, 0, 0);
+     g_autoptr(GDateTime) now = g_date_time_add_seconds(epoch,
+         t->state.calendar_adjust_seconds + (int64_t)((uint64_t)ticks / 32768));
+@@ -196,6 +213,9 @@ const DB2010RegMap *dbrtc_map(void)
+         RTC_WORD(0), RTC_WORD(2), RTC_WORD(4), RTC_WORD(6), RTC_WORD(8),
+         RTC_WORD(12), RTC_WORD(14), RTC_WORD(16), RTC_WORD(18),
+         RTC_WORD(20), RTC_WORD(30),
++        RTC_WORD(0x28), RTC_WORD(0x2a), RTC_WORD(0x2c), RTC_WORD(0x2e),
++        RTC_WORD(0x30), RTC_WORD(0x32), RTC_WORD(0x34), RTC_WORD(0x36),
++        RTC_WORD(0x38), RTC_WORD(0x3a), RTC_WORD(0x3c), RTC_WORD(0x3e),
+     };
+ #undef RTC_WORD
+     static DB2010RegMap map;
+diff --git a/hw/arm/db2010-sim-card.c b/hw/arm/db2010-sim-card.c
+index e702cb2cbf..7a29df1ac6 100644
+--- a/hw/arm/db2010-sim-card.c
++++ b/hw/arm/db2010-sim-card.c
+@@ -44,7 +44,7 @@ void dbsim_card_init(DB2010SimCard *c)
+             .structure=profile[i].structure,.size=profile[i].size};
+     }
+     static const uint8_t iccid[] = {0x98,0x94,0x10,0,0,0,0,0,0,0xf0};
+-    static const uint8_t imsi[] = {8,0x10,0x10,0x10,0x32,0x54,0x76,0x98,0xf0};
++    static const uint8_t imsi[] = {8,0x09,0x10,0x10,0x10,0x32,0x54,0x76,0x98};
+     memcpy(c->files[4].data,iccid,sizeof(iccid));
+     memcpy(c->files[5].data,imsi,sizeof(imsi));
+     c->files[6].data[0]=0xff; c->files[7].data[0]=2;
+diff --git a/hw/arm/db2010-simif.c b/hw/arm/db2010-simif.c
+index d67144df17..293fb73cd4 100644
+--- a/hw/arm/db2010-simif.c
++++ b/hw/arm/db2010-simif.c
+@@ -21,9 +21,12 @@ void dbsim_reset(DB2010Simif *s)
+ {
+     uint32_t ns=s->byte_ns;
+     DB2010Signal rx=s->rx_irq, tx=s->tx_irq;
+-    bool omit=s->omit_diagnostics;
+-    *s=(DB2010Simif){.omit_diagnostics=omit,.byte_ns=ns,.rx_irq=rx,.tx_irq=tx,.rx_due=-1,.tx_due=-1};
+-    dbsim_card_init(&s->card); update_irq(s);
++    bool omit=s->omit_diagnostics, no_card=s->no_card;
++    *s=(DB2010Simif){.omit_diagnostics=omit,.no_card=no_card,.byte_ns=ns,.rx_irq=rx,.tx_irq=tx,.rx_due=-1,.tx_due=-1};
++    if (!s->no_card) { dbsim_card_init(&s->card); }
++    /* Cold controller: R4DB005 reads setup before OR 0x40, card or not. */
++    s->setup_known=true; s->regs[1]=0;
++    update_irq(s);
+ }
+ void dbsim_advance(DB2010Simif *s, uint64_t now)
+ {
+@@ -49,7 +52,7 @@ static const char *access_inner(DB2010Simif *s, DB2010Access *a)
+         if (!s->active) { return "simif_card_not_active"; }
+         if (a->write) {
+             if (s->tx_due>=0) { return "simif_transmit_busy"; }
+-            const char *fault=dbsim_card_input(&s->card,a->value);
++            const char *fault=s->no_card ? NULL : dbsim_card_input(&s->card,a->value);
+             if (fault) { return fault; }
+             s->tx_bytes++; s->tx_ready=s->tx_event=false; s->tx_due=a->now+s->byte_ns;
+             if (s->card.output_len && !s->rx_ready && s->rx_due<0) {
+@@ -81,8 +84,10 @@ static const char *access_inner(DB2010Simif *s, DB2010Access *a)
+             }
+             if (!(old&1) && (v&1) && (v&4)) {
+                 s->active=true; s->rx_ready=s->tx_ready=s->tx_event=false;
+-                s->activations++; dbsim_card_activate(&s->card);
+-                s->rx_due=a->now+s->byte_ns; s->tx_due=-1;
++                s->activations++;
++                if (!s->no_card) { dbsim_card_activate(&s->card); }
++                /* An empty SIM holder never produces ATR or APDU bytes. */
++                s->rx_due=s->no_card ? -1 : a->now+s->byte_ns; s->tx_due=-1;
+             }
+         }
+     } else {
+@@ -129,7 +134,7 @@ const DB2010RegMap *dbsim_map(void)
+ void dbsim_export(DB2010Simif *s, QDict *snapshot)
+ {
+     QDict *out=qdict_new(); QList *history=qlist_new();
+-    qdict_put_str(out,"profile","pmb7850-gsm-stub-native-simif");
++    qdict_put_str(out,"profile",s->no_card ? "pmb7850-no-card-native-simif" : "pmb7850-gsm-stub-native-simif");
+     qdict_put_bool(out,"synthetic",true); qdict_put_int(out,"byte_ns",s->byte_ns);
+     qdict_put_bool(out,"active",s->active); qdict_put_int(out,"activations",s->activations);
+     qdict_put_bool(out,"rx_ready",s->rx_ready); qdict_put_bool(out,"tx_ready",s->tx_ready);
+diff --git a/hw/arm/db2010-simif.h b/hw/arm/db2010-simif.h
+index f3ca8ce1e8..79b877fbb8 100644
+--- a/hw/arm/db2010-simif.h
++++ b/hw/arm/db2010-simif.h
+@@ -13,6 +13,7 @@ typedef struct DB2010SimEvent {
+ } DB2010SimEvent;
+ typedef struct DB2010Simif {
+     bool omit_diagnostics;
++    bool no_card;
+     uint32_t byte_ns;
+     uint8_t regs[8];
+     bool active, rx_ready, tx_ready, tx_event, setup_known;
+diff --git a/hw/arm/db2010-simple.c b/hw/arm/db2010-simple.c
+index 231a137618..42d0747feb 100644
+--- a/hw/arm/db2010-simple.c
++++ b/hw/arm/db2010-simple.c
+@@ -1,5 +1,7 @@
+ /* Simple access owners; SPDX-License-Identifier: GPL-2.0-or-later */
+ #include "qemu/osdep.h"
++#include "hw/core/cpu.h"
++#include "target/arm/cpu.h"
+ #include "qapi/error.h"
+ #include "qemu/error-report.h"
+ #include "db2010-components.h"
+@@ -41,7 +43,7 @@ static const char *power_action(void *opaque, const DB2010DecodedAccess *d,
+         return "power_hold_other_bits_unmodeled";
+     }
+     bool release = (s->power_value & 1) && !(value & 1);
+-    if (release && (!s->allow_startup_release || a->pc != 0x44aceab8 ||
++    if (release && (!s->allow_startup_release || (s->w810_startup_release ? a->pc != 0x44d29a78 && a->pc != 0x44c67830 : a->pc != 0x44aceab8) ||
+                     s->startup_releases || s->power_value != 0x8d || value != 0x8c)) {
+         return "power_hold_release_unmodeled";
+     }
+@@ -125,6 +127,7 @@ G_STATIC_ASSERT(ARRAY_SIZE(bluetooth_commands) < 32);
+ static const uint8_t bluetooth_error[] = {4, 0x0e, 4, 1, 3, 0x0c, 3};
+ static unsigned bluetooth_response_length(const DB2010Uart *s)
+ {
++    if (s->bluetooth_ack_level >= 5 && s->bluetooth_opcode == 0x1005) { return 14; }
+     if (s->bluetooth_ack_level >= 4 && s->bluetooth_opcode == 0x1005) { return 14; }
+     return s->bluetooth_ack_level >= 3 && s->bluetooth_opcode == 0x1009 ? 13 : sizeof(bluetooth_error);
+ }
+@@ -137,6 +140,13 @@ bool db2010_bluetooth_state_valid(const DB2010Uart *s)
+ static uint8_t bluetooth_response_byte(const DB2010Uart *s)
+ {
+     unsigned pos = s->bluetooth_rx_pos;
++    if (s->bluetooth_ack_level >= 5 && s->bluetooth_opcode == 0x1005) {
++        /* Правдоподобные параметры модуля 2006 года (допущение, не измерение):
++         * ACL MTU 1024, SCO MTU 255, 4 ACL-пакета, 2 SCO. */
++        static const uint8_t w810_init_ok_buffers[] =
++            {4, 0x0e, 11, 1, 5, 0x10, 0, 0x00, 0x04, 0xff, 0x04, 0x00, 0x02, 0x00};
++        return w810_init_ok_buffers[pos];
++    }
+     if (s->bluetooth_ack_level >= 4 && s->bluetooth_opcode == 0x1005) {
+         static const uint8_t no_buffers[] = {4, 0x0e, 11, 1, 5, 0x10, 0, 0, 0, 0, 0, 0, 0, 0};
+         return no_buffers[pos];
+@@ -163,6 +173,14 @@ static void bluetooth_update_irq(DB2010Uart *s)
+ static const char *bluetooth_uart_action(void *opaque, const DB2010DecodedAccess *d, DB2010Access *a)
+ {
+     DB2010Uart *s = opaque;
++    {
++        CPUState *cs = qemu_get_cpu(0);
++        uint32_t pc = cs ? (uint32_t)cpu_env(cs)->regs[15] : 0;
++        if (getenv("W810_TRACE")) {
++            error_report("W810_BT_REG %s off=%#x val=%#x pc=%#x", a->write ? "w" : "r",
++                         d->rule->offset, (unsigned)a->value, pc);
++        }
++    }
+     switch (d->rule->offset) {
+     case 0:
+         if (s->bluetooth_rx_pos >= bluetooth_response_length(s)) { return "bluetooth_uart_rx_empty"; }
+@@ -225,7 +243,13 @@ static const char *uart_tx(void *opaque, const DB2010DecodedAccess *d, DB2010Acc
+                 if (s->bluetooth_tx_pos + 1 == bluetooth_commands[i].length) { complete = i + 1; }
+             }
+         }
+-        if (!candidates) { return "bluetooth_h4_command_unmodeled"; }
++        if (!candidates) {
++            error_report("W810_BT_TX_UNMATCHED byte=%#x pos=%u", (unsigned)a->value,
++                         s->bluetooth_tx_pos);
++            return "bluetooth_h4_command_unmodeled";
++        }
++        error_report("W810_BT_TX byte=%#x pos=%u cands=%#x", (unsigned)a->value,
++                     s->bluetooth_tx_pos, candidates);
+     }
+     if (bt && s->bluetooth_rx_pos < bluetooth_response_length(s)) { return "bluetooth_response_not_drained"; }
+     if (a->commit) {
+@@ -247,6 +271,8 @@ static const char *uart_tx(void *opaque, const DB2010DecodedAccess *d, DB2010Acc
+                 s->bluetooth_tx_pos = 0;
+                 s->bluetooth_candidates = (1u << ARRAY_SIZE(bluetooth_commands)) - 1;
+                 s->bluetooth_commands++;
++                error_report("W810_BT_CMD opcode=%#x index=%u",
++                             s->bluetooth_opcode, i);
+                 if (s->bluetooth_opcode == 0x0c03) { s->bluetooth_resets++; }
+                 if (s->bluetooth_error_peer) { s->bluetooth_rx_pos = 0; s->bluetooth_rx_timeout = true; }
+                 bluetooth_update_irq(s);
+@@ -311,9 +337,26 @@ static void data_uart_receive(void *opaque, const uint8_t *bytes, int count)
+ {
+     db2010_data_uart_receive(opaque, bytes, count);
+ }
++static bool uart_explore(const char *what, DB2010Access *a)
++{
++    static unsigned count;
++    if (!getenv("W810_MMIO_LATCH")) { return false; }
++    if (a->commit && count++ < 100) {
++        error_report("W810_VALUE %s addr=%#x val=%#x pc=%#x", what, a->address, a->value, a->pc);
++    }
++    return true;
++}
+ static const char *data_uart_action(void *opaque, const DB2010DecodedAccess *d, DB2010Access *a)
+ {
+     DB2010Uart *s = opaque;
++    {
++        CPUState *cs = qemu_get_cpu(0);
++        uint32_t pc = cs ? (uint32_t)cpu_env(cs)->regs[15] : 0;
++        if (getenv("W810_TRACE")) {
++            error_report("W810_UART_REG bank=%u %s id=%#x val=%#x pc=%#x", d->bank,
++                         a->write ? "w" : "r", d->id, (unsigned)a->value, pc);
++        }
++    }
+     switch (d->id) {
+     case 0:
+         if (!s->data_count) { return "data_uart_rx_empty"; }
+@@ -326,7 +369,7 @@ static const char *data_uart_action(void *opaque, const DB2010DecodedAccess *d,
+         break;
+     case 0x0a:
+         if (a->write) {
+-            if (a->value != 7 && a->value != 0x100 && a->value != 0x102) {
++            if (a->value != 7 && a->value != 0x100 && a->value != 0x102 && !(s->w810_data_mode && a->value==0) && !uart_explore("uart-mode", a)) {
+                 return "data_uart_mode_unmodeled";
+             }
+             if (a->commit) {
+@@ -340,13 +383,13 @@ static const char *data_uart_action(void *opaque, const DB2010DecodedAccess *d,
+         break;
+     case 0x12:
+         if (a->write) {
+-            if (a->value & ~0x1fff) { return "data_uart_mask_unmodeled"; }
++            if ((a->value & ~0x1fff) && !uart_explore("uart-mask", a)) { return "data_uart_mask_unmodeled"; }
+             if (a->commit) { s->data_mask = a->value; }
+         } else { a->value = s->data_mask; }
+         break;
+     case 0x14:
+         if (a->write) {
+-            if (!a->value || (a->value & ~0x1f8)) { return "data_uart_ack_unmodeled"; }
++            if ((!a->value || (a->value & ~0x1f8)) && !uart_explore("uart-ack", a)) { return "data_uart_ack_unmodeled"; }
+             if (a->commit) {
+                 if (a->value & 0x40) { s->data_timeout = false; }
+                 if (a->value & 0x20) { s->data_autobaud = false; }
+@@ -391,7 +434,7 @@ const DB2010RegMap *db2010_uart_map(void)
+     static const uint32_t bases[] = {0xfb060000, 0xfc040000, 0xfc030000, 0xfb040000};
+     static const DB2010RegRule port[] = {
+         DB_REG(2, .alignment = 2,
+-            .write = {.kind = DB_ACTION_CALLBACK, .widths = DB_WIDTH16,
++            .write = {.kind = DB_ACTION_CALLBACK, .widths = DB_WIDTH8 | DB_WIDTH16,
+                 .callback = uart_tx, .constraint = {.kind = DB_VALUE_RANGE,
+                     .maximum = 255, .fault = "uart_access_unmodeled"}}),
+         DB_REG(0x2c, .alignment = 2,
+diff --git a/hw/arm/db2010-time.c b/hw/arm/db2010-time.c
+index f9bb57e69e..a46d955561 100644
+--- a/hw/arm/db2010-time.c
++++ b/hw/arm/db2010-time.c
+@@ -38,7 +38,10 @@ static int64_t display_due(void *opaque)
+     if (s->stop) { return -1; }
+     int64_t due = -1;
+     if (s->dma->config.display_frame && d->display_first_burst_done &&
+-        d->pdi.state.dma_armed && !d->display_completed) { due = d->display_due; }
++        d->pdi.state.dma_armed && !d->display_completed) {
++        /* display_active catches up burst by burst; completion time is exact. */
++        due = d->display_due + 64 * (MIN(MAX(d->pdi.state.dma_bytes / 16, 1), 256) - 1);
++    }
+     if (d->pdi.state.busy_until > db2010_virtual_ns()) {
+         due = due < 0 ? d->pdi.state.busy_until : MIN(due, d->pdi.state.busy_until);
+     }
+diff --git a/hw/arm/db2010-timer.c b/hw/arm/db2010-timer.c
+index 671b49eae2..4b2dbbbc6c 100644
+--- a/hw/arm/db2010-timer.c
++++ b/hw/arm/db2010-timer.c
+@@ -87,15 +87,28 @@ static bool bluetooth_routed(const DB2010Timer *t)
+         t->state.masks_known[0] && t->state.masks_known[1] &&
+         !(t->state.masks[0] & (1u << 28)) && !(t->state.masks[1] & (1u << 19));
+ }
++/* W810 MemStick_INT_Process: OSE152 = tertiary16 / cascade30, level. */
++static bool mstick_routed(const DB2010Timer *t)
++{
++    return t->state.mstick_pending && !t->state.selected &&
++        t->state.masks_known[0] && t->state.masks_known[2] &&
++        !(t->state.masks[0] & (1u << 30)) && !(t->state.masks[2] & (1u << 16));
++}
+ static bool data_uart_routed(const DB2010Timer *t)
+ {
+     return t->config.data_uart_route && t->state.data_uart_pending && !t->state.selected &&
+         t->state.masks_known[0] && t->state.masks_known[1] &&
+         !(t->state.masks[0] & (1u << 28)) && !(t->state.masks[1] & (1u << 16));
+ }
++/* W810 Edsp_Isr_Process: первичная линия 25, без каскада. */
++static bool edsp_routed(const DB2010Timer *t)
++{
++    return t->state.edsp_pending && !t->state.selected && t->state.masks_known[0] &&
++        !(t->state.masks[0] & (1u << 25));
++}
+ bool dbirq_any_routed(const DB2010Timer *t)
+ {
+-    return dbirq_keypad_routed(t) || dbtimer_routed(t) || paired_timer_routed(t) || dbirq_i2c_routed(t) || dbirq_pdi_routed(t) || dbirq_dma_routed(t) || dbirq_dsp_routed(t) ||
++    return edsp_routed(t) || mstick_routed(t) || dbirq_keypad_routed(t) || dbtimer_routed(t) || paired_timer_routed(t) || dbirq_i2c_routed(t) || dbirq_pdi_routed(t) || dbirq_dma_routed(t) || dbirq_dsp_routed(t) ||
+         dbirq_rtc_routed(t) || sim_rx_routed(t) || sim_tx_routed(t) || bluetooth_routed(t) || data_uart_routed(t);
+ }
+ 
+@@ -175,6 +188,22 @@ static const char *timer_action(void *opaque, const DB2010DecodedAccess *d, DB20
+         } else if (d->id == DBT_PAIRED_LOAD) {
+             t->state.paired_load = *value;
+             t->state.paired_load_known = true;
++        } else if (t->config.w810_pending_clear &&
++                   (d->id == DBT_PRIMARY_PENDING || d->id == DBT_SECONDARY_PENDING || d->id == DBT_TERTIARY_PENDING)) {
++            /* W810 startup writes ~BIT(n) to pending bank in 449afea4.
++             * Capture only clearing one currently unmodeled/quiescent source; do not
++             * alter any modeled pending line or synthesize an interrupt. */
++            uint32_t mask = ~*value;
++            if (!mask || (mask & (mask - 1))) { return "w810_irq_pending_clear_unmodeled"; }
++            if (d->id == DBT_SECONDARY_PENDING && mask == (1u << 25)) {
++                /* Original W810 timer init clears the pending timer latch at 449afe9e. */
++                t->state.pending = false;
++                return NULL;
++            }
++            if (d->id == DBT_TERTIARY_PENDING && mask == (1u << 16)) { return NULL; } /* a level, nothing latched */
++            DB2010Access read = *a; read.write = false;
++            const char *fault = timer_action(t, d, &read);
++            if (fault || (read.value & mask)) { return "w810_irq_pending_clear_active_unmodeled"; }
+         } else {
+             return "timer_irq_register_write_unmodeled";
+         }
+@@ -205,14 +234,16 @@ static const char *timer_action(void *opaque, const DB2010DecodedAccess *d, DB20
+             if (t->config.simif_route && t->state.sim_tx_pending && t->state.masks_known[1] && !(t->state.masks[1] & (1u<<6))) { *value |= 1u<<28; }
+             if (t->config.data_uart_route && t->state.data_uart_pending && t->state.masks_known[1] && !(t->state.masks[1] & (1u << 16))) { *value |= 1u << 28; }
+             if (t->config.bluetooth_route && t->state.bluetooth_pending && t->state.masks_known[1] && !(t->state.masks[1] & (1u << 19))) { *value |= 1u << 28; }
++            if (t->state.mstick_pending && t->state.masks_known[2] && !(t->state.masks[2] & (1u << 16))) { *value |= 1u << 30; }
+             if (t->config.dsp_route && t->state.dsp_pending) { *value |= 1u << 9; }
++            if (t->state.edsp_pending) { *value |= 1u << 25; }
+             break;
+         case DBT_PRIMARY_SELECT:
+         case DBT_SECONDARY_SELECT:
+             return dbtimer_dispatch(t, &(DB2010TimerEvent){.kind = DBIRQ_READ_SELECTION, .address = d->rule->offset, .value = value});
+         case DBT_TERTIARY_PENDING:
+             if (!t->config.i2c_route && !t->config.display_route && !t->config.keypad_route) { return "timer_irq_register_unmodeled"; }
+-            *value = (t->state.keypad_pending ? 1 : 0) | (t->state.i2c_pending ? (1u << 10) : 0) | (t->state.dma_pending ? (1u << 17) : 0); break;
++            *value = (t->state.keypad_pending ? 1 : 0) | (t->state.mstick_pending ? (1u << 16) : 0) | (t->state.i2c_pending ? (1u << 10) : 0) | (t->state.dma_pending ? (1u << 17) : 0); break;
+         case DBT_TERTIARY_SELECT:
+             return dbtimer_dispatch(t, &(DB2010TimerEvent){.kind = DBIRQ_READ_SELECTION, .address = d->rule->offset, .value = value});
+         default: return "timer_irq_register_unmodeled";
+@@ -237,10 +268,10 @@ const DB2010RegMap *dbtimer_map(void)
+             .write = {.kind = DB_ACTION_REJECT, .widths = DB_WIDTH32, .fault = "timer_irq_register_write_unmodeled"}),
+         DB_REG(0xfb020100, .id = DBT_PRIMARY_PENDING, .alignment = 4, .backing_width = 4,
+             .read = {.kind = DB_ACTION_CALLBACK, .widths = DB_WIDTH32, .callback = timer_action},
+-            .write = {.kind = DB_ACTION_REJECT, .widths = DB_WIDTH32, .fault = "timer_irq_register_write_unmodeled"}),
++            .write = {.kind = DB_ACTION_CALLBACK, .widths = DB_WIDTH32, .callback = timer_action}),
+         DB_REG(0xfb020200, .id = DBT_SECONDARY_PENDING, .alignment = 4, .backing_width = 4,
+             .read = {.kind = DB_ACTION_CALLBACK, .widths = DB_WIDTH32, .callback = timer_action},
+-            .write = {.kind = DB_ACTION_REJECT, .widths = DB_WIDTH32, .fault = "timer_irq_register_write_unmodeled"}),
++            .write = {.kind = DB_ACTION_CALLBACK, .widths = DB_WIDTH32, .callback = timer_action}),
+         DB_REG(0xfb020110, .id = DBT_PRIMARY_SELECT, .alignment = 4, .backing_width = 4,
+             .read = {.kind = DB_ACTION_CALLBACK, .widths = DB_WIDTH32, .callback = timer_action},
+             .write = {.kind = DB_ACTION_REJECT, .widths = DB_WIDTH32, .fault = "timer_irq_register_write_unmodeled"}),
+@@ -249,7 +280,7 @@ const DB2010RegMap *dbtimer_map(void)
+             .write = {.kind = DB_ACTION_REJECT, .widths = DB_WIDTH32, .fault = "timer_irq_register_write_unmodeled"}),
+         DB_REG(0xfb020300, .id = DBT_TERTIARY_PENDING, .alignment = 4, .backing_width = 4,
+             .read = {.kind = DB_ACTION_CALLBACK, .widths = DB_WIDTH32, .callback = timer_action},
+-            .write = {.kind = DB_ACTION_REJECT, .widths = DB_WIDTH32, .fault = "timer_irq_register_write_unmodeled"}),
++            .write = {.kind = DB_ACTION_CALLBACK, .widths = DB_WIDTH32, .callback = timer_action}),
+         DB_REG(0xfb020310, .id = DBT_TERTIARY_SELECT, .alignment = 4, .backing_width = 4,
+             .read = {.kind = DB_ACTION_CALLBACK, .widths = DB_WIDTH32, .callback = timer_action},
+             .write = {.kind = DB_ACTION_REJECT, .widths = DB_WIDTH32, .fault = "timer_irq_register_write_unmodeled"}),
+@@ -286,21 +317,23 @@ static const char *dbtimer_ack_selected(DB2010Timer *t, const DB2010TimerEvent *
+     if (value != 1) {
+         return "irq_ack_value_unmodeled";
+     }
+-    if ((t->state.dsp_selected || t->state.sim_rx_selected) && address != 0xfb020118) { return "irq_ack_wrong_bank"; }
++    if ((t->state.dsp_selected || t->state.edsp_selected || t->state.sim_rx_selected) && address != 0xfb020118) { return "irq_ack_wrong_bank"; }
+     if (address != 0xfb020118) {
+-        if (address != ((t->state.i2c_selected || t->state.dma_selected || t->state.keypad_selected) ? 0xfb020318 : 0xfb020218)) { return "irq_ack_wrong_bank"; }
++        if (address != ((t->state.i2c_selected || t->state.dma_selected || t->state.keypad_selected || t->state.mstick_selected) ? 0xfb020318 : 0xfb020218)) { return "irq_ack_wrong_bank"; }
+         if (t->state.paired_selected) { t->state.paired_pending = false; }
+-        else if (!t->state.keypad_selected && !t->state.i2c_selected && !t->state.pdi_selected && !t->state.dma_selected && !t->state.rtc_selected && !t->state.sim_tx_selected && !t->state.bluetooth_selected && !t->state.data_uart_selected) { t->state.pending = false; }
++        else if (!t->state.keypad_selected && !t->state.i2c_selected && !t->state.pdi_selected && !t->state.dma_selected && !t->state.rtc_selected && !t->state.sim_tx_selected && !t->state.bluetooth_selected && !t->state.mstick_selected && !t->state.data_uart_selected) { t->state.pending = false; }
+         t->state.secondary_acked = DBIRQ_SECONDARY_ACKED;
+     } else {
+-        if (!t->state.secondary_acked && !t->state.dsp_selected && !t->state.sim_rx_selected) {
++        if (!t->state.secondary_acked && !t->state.dsp_selected && !t->state.edsp_selected && !t->state.sim_rx_selected) {
+             return "irq_primary_ack_before_secondary";
+         }
+         t->state.selected = DBIRQ_UNSELECTED;
+         t->state.sim_rx_selected = t->state.sim_tx_selected = false;
++        t->state.edsp_selected = false;
+         t->state.keypad_selected = false;
+         t->state.rtc_selected = false;
+         t->state.bluetooth_selected = false;
++        t->state.mstick_selected = false;
+         t->state.data_uart_selected = false;
+         t->state.paired_selected = false;
+         t->state.i2c_selected = t->state.pdi_selected = t->state.dma_selected = t->state.dsp_selected = false;
+@@ -317,7 +350,8 @@ static const char *dbtimer_select_source(DB2010Timer *t)
+     bool keypad = dbirq_keypad_routed(t);
+     bool rtc = dbirq_rtc_routed(t);
+     bool sim_rx=sim_rx_routed(t), sim_tx=sim_tx_routed(t), bt=bluetooth_routed(t), serial=data_uart_routed(t);
+-    if (!timer && !i2c && !pdi && !dma && !dsp && !keypad && !rtc && !sim_rx && !sim_tx && !bt && !serial) {
++    bool edsp = edsp_routed(t), stick = mstick_routed(t);
++    if (!stick && !edsp && !timer && !i2c && !pdi && !dma && !dsp && !keypad && !rtc && !sim_rx && !sim_tx && !bt && !serial) {
+         return "irq_entry_without_routed_source";
+     }
+     if (!t->config.unlimited_irqs && t->state.irqs >= t->config.max_irqs) {
+@@ -337,6 +371,10 @@ static const char *dbtimer_select_source(DB2010Timer *t)
+     t->state.sim_tx_selected=!other && !sim_rx && sim_tx;
+     t->state.bluetooth_selected = !other && !sim_rx && !sim_tx && bt;
+     t->state.data_uart_selected = !other && !sim_rx && !sim_tx && !bt && serial;
++    t->state.edsp_selected = edsp && !other && !sim_rx && !sim_tx && !bt && !serial;
++    t->state.mstick_selected = stick && !edsp && !other && !sim_rx && !sim_tx && !bt && !serial;
++    if (t->state.mstick_selected) { t->state.mstick_irqs++; }
++    if (t->state.edsp_selected) { t->state.edsp_pending = false; }
+     if (t->state.data_uart_selected) { t->state.data_uart_irqs++; }
+     if (t->state.bluetooth_selected) { t->state.bluetooth_irqs++; }
+     if (t->state.sim_rx_selected) { t->state.sim_rx_irqs++; }
+@@ -359,13 +397,18 @@ static const char *dbtimer_select_source(DB2010Timer *t)
+ }
+ static const char *dbtimer_read_selected(DB2010Timer *t, const DB2010TimerEvent *e)
+ {
++    if (t->state.selected && t->state.mstick_selected) {
++        if (e->address == 0xfb020210) { return "irq_selection_wrong_bank"; }
++        *e->value = e->address == 0xfb020110 ? 30 : 16;
++        return NULL;
++    }
+     if (e->address == 0xfb020310) {
+         if (!t->state.selected || (!t->state.keypad_selected && !t->state.i2c_selected && !t->state.dma_selected)) { return "irq_selection_without_pending"; }
+         *e->value = t->state.keypad_selected ? 0 : t->state.dma_selected ? 17 : 10;
+     } else {
+         if (!t->state.selected) { return "irq_selection_without_pending"; }
+-        if ((t->state.keypad_selected || t->state.i2c_selected || t->state.dma_selected || t->state.dsp_selected || t->state.sim_rx_selected) && e->address == 0xfb020210) { return "irq_selection_wrong_bank"; }
+-        *e->value = t->state.data_uart_selected ? (e->address == 0xfb020110 ? 28 : 16) : t->state.bluetooth_selected ? (e->address == 0xfb020110 ? 28 : 19) : t->state.sim_rx_selected ? 5 : t->state.sim_tx_selected ? (e->address==0xfb020110 ? 28:6) : t->state.dsp_selected ? 9 : e->address == 0xfb020110 ?
++        if ((t->state.keypad_selected || t->state.i2c_selected || t->state.dma_selected || t->state.dsp_selected || t->state.edsp_selected || t->state.sim_rx_selected) && e->address == 0xfb020210) { return "irq_selection_wrong_bank"; }
++        *e->value = t->state.edsp_selected ? 25 : t->state.data_uart_selected ? (e->address == 0xfb020110 ? 28 : 16) : t->state.bluetooth_selected ? (e->address == 0xfb020110 ? 28 : 19) : t->state.sim_rx_selected ? 5 : t->state.sim_tx_selected ? (e->address==0xfb020110 ? 28:6) : t->state.dsp_selected ? 9 : e->address == 0xfb020110 ?
+             ((t->state.i2c_selected || t->state.dma_selected || t->state.keypad_selected) ? 30 : 28) : (t->state.rtc_selected ? 15 : t->state.pdi_selected ? 13 : t->state.paired_selected ? 26 : 25);
+     }
+     return NULL;
+@@ -383,6 +426,8 @@ static const char *dbtimer_dispatch(DB2010Timer *t, const DB2010TimerEvent *e)
+     case DBIRQ_READ_SELECTION: return dbtimer_read_selected(t, e);
+     case DBIRQ_SOURCE:
+         switch (e->line) {
++        case DBIRQ_EDSP: t->state.edsp_pending=e->level; break;
++        case DBIRQ_MSTICK: t->state.mstick_pending = e->level; break;
+         case DBIRQ_DATA_UART: t->state.data_uart_pending=e->level; break;
+         case DBIRQ_BLUETOOTH: t->state.bluetooth_pending=e->level; break;
+         case DBIRQ_SIM_RX: t->state.sim_rx_pending=e->level; break;
+@@ -529,6 +574,8 @@ void dbtimer_input(void *opaque, bool level)
+ const bool *dbtimer_input_latch(const DB2010Timer *timer, DB2010IrqLine line)
+ {
+     switch (line) {
++    case DBIRQ_EDSP: return &timer->state.edsp_pending;
++    case DBIRQ_MSTICK: return &timer->state.mstick_pending;
+     case DBIRQ_DATA_UART: return &timer->state.data_uart_pending;
+     case DBIRQ_BLUETOOTH: return &timer->state.bluetooth_pending;
+     case DBIRQ_SIM_RX: return &timer->state.sim_rx_pending;
+diff --git a/hw/arm/db2010-timer.h b/hw/arm/db2010-timer.h
+index e0ead0f2b1..563244c966 100644
+--- a/hw/arm/db2010-timer.h
++++ b/hw/arm/db2010-timer.h
+@@ -19,6 +19,7 @@ typedef struct DB2010TimerConfig {
+     bool simif_route;
+     bool bluetooth_route;
+     bool paired_channel;
++    bool w810_pending_clear;
+     bool data_uart_route;
+     uint64_t max_irqs;
+     bool unlimited_irqs;
+@@ -49,6 +50,7 @@ typedef struct DB2010TimerRuntime {
+     uint64_t keypad_irqs;
+     bool dsp_pending;
+     bool dsp_selected;
++    bool edsp_pending, edsp_selected;
+     uint64_t dsp_irqs;
+     bool rtc_pending, rtc_selected, rtc_input_level;
+     uint64_t rtc_irqs;
+@@ -57,6 +59,8 @@ typedef struct DB2010TimerRuntime {
+     uint64_t sim_rx_irqs, sim_tx_irqs;
+     bool bluetooth_pending, bluetooth_selected;
+     uint64_t bluetooth_irqs;
++    bool mstick_pending, mstick_selected;
++    uint64_t mstick_irqs;
+     uint64_t last_cycles;
+     uint64_t idle_cycles;
+     uint64_t irqs;
+@@ -109,7 +113,7 @@ typedef struct QDict QDict;
+ typedef struct QList QList;
+ void dbtimer_export(DB2010Timer *model, QDict *snapshot, QList * irq_events);
+ typedef enum DB2010IrqLine {
+-    DBIRQ_I2C, DBIRQ_PDI, DBIRQ_DMA, DBIRQ_DSP, DBIRQ_KEYPAD, DBIRQ_RTC, DBIRQ_SIM_RX, DBIRQ_SIM_TX, DBIRQ_BLUETOOTH, DBIRQ_DATA_UART,
++    DBIRQ_I2C, DBIRQ_PDI, DBIRQ_DMA, DBIRQ_DSP, DBIRQ_KEYPAD, DBIRQ_RTC, DBIRQ_SIM_RX, DBIRQ_SIM_TX, DBIRQ_BLUETOOTH, DBIRQ_DATA_UART, DBIRQ_EDSP, DBIRQ_MSTICK,
+ } DB2010IrqLine;
+ typedef struct DB2010IrqInput {
+     DB2010Timer *timer;
+diff --git a/hw/arm/db2010-transfer-links.c b/hw/arm/db2010-transfer-links.c
+index b60c4879e8..8fc4955173 100644
+--- a/hw/arm/db2010-transfer-links.c
++++ b/hw/arm/db2010-transfer-links.c
+@@ -47,7 +47,7 @@ const char *db2010_mailbox_access(void *opaque, DB2010Access *a)
+     fault = db2010_reg_execute(&s->fa_mailbox, &decoded, &preview);
+     a->value = preview.value;
+     if (fault) { return fault; }
+-    bool submit = a->write && decoded.id == DBFM_COMMAND_STATUS;
++    bool submit = a->write && decoded.id == DBFM_COMMAND_STATUS && (a->value & 1);
+     if (s->has_dsp_peer && submit) {
+         fault = dsp_peer_submit_fault(s);
+         if (fault) { return fault; }
+diff --git a/hw/arm/meson.build b/hw/arm/meson.build
+index a5382b3cb6..b34a6a70e0 100644
+--- a/hw/arm/meson.build
++++ b/hw/arm/meson.build
+@@ -4,6 +4,7 @@ arm_common_ss.add(when: 'CONFIG_DB2010', if_true: db2010_aac_dependency)
+ arm_common_ss.add(when: 'CONFIG_DB2010', if_true: files(
+   'db2010.c',
+   'db2010-cpu.c',
++  'db2010-edsp.c',
+   'db2010-checkpoint.c',
+   'db2010-time.c',
+   'db2010-clock.c',
+@@ -16,6 +17,7 @@ arm_common_ss.add(when: 'CONFIG_DB2010', if_true: files(
+   'db2010-bus-wiring.c',
+   'db2010-simple.c',
+   'db2010-keypad.c',
++  'db2010-mstick.c',
+   'db2010-sim-card.c',
+   'db2010-simif.c',
+   'db2010-register-bank.c',
