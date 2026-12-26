@@ -25,9 +25,9 @@
 #define PI 3.14159265f
 #define TICK_MS 10
 
-typedef enum Action { ACT_SAVE, ACT_PLAY, ACT_POWER, ACT_TOP, ACT_MINIMIZE, ACT_CLOSE, ACT_COUNT } Action;
+typedef enum Action { ACT_SAVE, ACT_PLAY, ACT_POWER, ACT_TOP, ACT_MINIMIZE, ACT_CLOSE, ACT_DISCARD, ACT_COUNT } Action;
 static const char *const action_text[ACT_COUNT] = {
-    "Сохранить", "Пуск / пауза", "Кнопка питания", "Поверх всех окон", "Свернуть", "Закрыть (без сохранения)"};
+    "Сохранить", "Пуск / пауза", "Кнопка питания", "Поверх всех окон", "Свернуть", "Закрыть", "Закрыть без сохранения"};
 
 typedef struct App {
     lh_os_app_t app;
@@ -42,6 +42,7 @@ typedef struct App {
     Key mouse, hover;
     Key held[256]; /* какую кнопку зажала клавиша; +1, 0 — никакую */
     bool top, menu, dirty, fresh;
+    bool closing, finished; /* сохраняем перед выходом; сохранять больше нечего */
     Box menu_box;
     int menu_item;
     /* сценарий --do для проверок */
@@ -106,14 +107,14 @@ static void draw_screen(App *a)
     Canvas part = canvas_part(&a->view, lcd(a));
     canvas_scale(&a->screen, &part);
 }
+static bool trouble(const App *a) { return !strncmp(a->status, "ОСТ", strlen("ОСТ")) || !strncmp(a->status, "ош", strlen("ош")); }
 static void draw(App *a)
 {
     memcpy(a->view.pixels, a->face.pixels, (size_t)a->view.stride * a->view.height);
     if (a->serial) { draw_screen(a); }
     for (int i = 0; i < KEY_COUNT; i++) { if (a->keys.down >> i & 1) { outline(a, (Key)i); } }
     /* надписи — на тёмном окошке внизу корпуса; останов важнее подсказки */
-    bool trouble = !strncmp(a->status, "ОСТ", strlen("ОСТ")) || !strncmp(a->status, "ош", strlen("ош"));
-    const char *note = a->hover != KEY_NONE && !trouble ? key_info[a->hover].label : a->status;
+    const char *note = a->hover != KEY_NONE && !a->closing && !trouble(a) ? key_info[a->hover].label : a->status;
     text_draw_box(&a->view, px(805) * a->k, (2530 - CROP_Y) * a->k, 540 * a->k, 6 * a->scale, GREY, note);
     if (a->menu) { draw_menu(a); }
 }
@@ -145,6 +146,9 @@ static int menu_at(const App *a, float x, float y)
     return clamp((int)(y - b.y - 1) / menu_row(a), ACT_COUNT - 1);
 }
 static void click_key(App *a, Key key) { keys_press(&a->keys, key); keys_release(&a->keys, key); }
+static void finish(App *a) { a->finished = true; lh_os_app_quit(&a->app); }
+/* Память сломавшегося или ещё не включившегося телефона не сохраняем. */
+static bool worth_saving(App *a) { return !a->finished && a->serial && !trouble(a) && emulator_alive(a->phone); }
 static void act(App *a, int action)
 {
     a->menu = false;
@@ -155,7 +159,13 @@ static void act(App *a, int action)
     case ACT_POWER: click_key(a, KEY_POWER); break;
     case ACT_TOP: a->top = !a->top; lh_os_window_set_topmost(&a->window, a->top); break;
     case ACT_MINIMIZE: lh_os_window_minimize(&a->window); break;
-    case ACT_CLOSE: lh_os_app_quit(&a->app); break;
+    case ACT_CLOSE:
+        if (a->closing) { break; }
+        if (!worth_saving(a)) { finish(a); break; }
+        a->closing = true;
+        emulator_save(a->phone);
+        break;
+    case ACT_DISCARD: finish(a); break;
     default: break;
     }
 }
@@ -226,6 +236,14 @@ static void on_input(lh_self_ptr context, const lh_input_event_ptr e)
     default: break;
     }
 }
+/* Alt+F4 и панель задач — то же, что «Закрыть»: сначала сохраняем. */
+static lh_bool_t on_close_request(lh_os_window_t *window, lh_ptr context)
+{
+    (void)window;
+    App *a = context;
+    act(a, ACT_CLOSE);
+    return a->finished;
+}
 static void on_close(lh_os_window_t *window, lh_os_window_close_reason_t reason, lh_ptr context)
 {
     (void)window; (void)reason;
@@ -279,7 +297,7 @@ static void run_script(App *a, uint64_t now)
             a->stats_at = now;
             a->stats_shown = a->shown;
         } else { fprintf(stderr, "непонятный шаг: %s:%s\n", step, arg); a->failed = 1; }
-        if (!a->script) { lh_os_app_quit(&a->app); }
+        if (!a->script && !a->closing) { finish(a); } /* проверки память не сохраняют */
     }
 }
 
@@ -302,6 +320,11 @@ static void on_tick(lh_os_window_t *window, lh_ptr context)
         }
         a->shown++;
         a->fresh = true;
+    }
+    if (a->closing) { /* не сохранилось — окно остаётся, причина внизу корпуса */
+        SaveState state = emulator_save_state(a->phone);
+        if (state == SAVE_DONE) { finish(a); }
+        if (state == SAVE_FAILED) { a->closing = false; }
     }
     char status[sizeof(a->status)];
     emulator_status(a->phone, status, sizeof(status));
@@ -387,6 +410,7 @@ static bool setup(App *a, float scale)
     lh_os_window_set_placement_v(&a->window, lh_os_window_placement_center);
     lh_os_window_set_on_input(&a->window, on_input, a);
     lh_os_window_set_on_close(&a->window, on_close, a);
+    lh_os_window_set_on_close_request(&a->window, on_close_request, a);
     if (!lh_os_window_open(&a->app, &a->window, "W810i", a->width, a->height)) {
         fprintf(stderr, "не удалось открыть окно\n");
         return false;

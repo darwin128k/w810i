@@ -33,6 +33,7 @@ struct Emulator {
     uint32_t keys[64];
     unsigned key_count;
     bool save, quit, alive;
+    SaveState saving;
     char status[256];
     uint32_t pixels[SCREEN_W * SCREEN_H];
     unsigned serial;
@@ -215,9 +216,15 @@ static bool save_flash(Emulator *e)
     if (!qmp_ok(e, qmp(e, "stop", NULL))) { return false; }
     bool written = qmp_ok(e, qmp(e, "qom-set", "path", "/machine", "property", "flash-byte-export", "value", out, NULL));
     if (!qmp_ok(e, qmp(e, "cont", NULL)) || !written) { return false; }
-    char *moved = shell(e, "mv \"saves/$1.new/nor.bin\" \"saves/$1.bin\" && rmdir \"saves/$1.new\"", e->config.variant, NULL, NULL);
+    /* Ничего не изменилось — не пишем; прошлое сохранение остаётся в ИМЯ.old.bin. */
+    char *moved = shell(e, "set -e; new=\"saves/$1.new/nor.bin\"; "
+                           "if cmp -s \"$new\" \"firmware/$1/nor.bin\"; then rm \"$new\"; echo same; else "
+                           "if [ -e \"saves/$1.bin\" ]; then mv \"saves/$1.bin\" \"saves/$1.old.bin\"; fi; "
+                           "mv \"$new\" \"saves/$1.bin\"; fi; rmdir \"saves/$1.new\"", e->config.variant, NULL, NULL);
     if (!moved) { return false; }
+    bool same = moved[0] == 's';
     free(moved);
+    if (same) { return true; }
     Firmware fw = {.host = e->host};
     snprintf(out, sizeof(out), "%s/saves/%s.bin", e->config.work, e->config.variant);
     if (firmware_flash(&fw, e->config.variant, out)) { return true; }
@@ -341,7 +348,7 @@ static lh_void work(void *opaque)
         if (!e->key_count && !e->save && !e->quit) { /* пока картинка меняется, опрашиваем чаще */
             lh_os_condition_wait_for(&e->wake, &e->lock, lh_os_tick_ms64() - moved < 1000 ? 5 : 30);
         }
-        bool quit = e->quit, save = !e->key_count && e->save, press = e->key_count > 0;
+        bool quit = e->quit && !e->save, save = !e->key_count && e->save, press = e->key_count > 0;
         uint32_t down = e->keys[0];
         if (press) { memmove(e->keys, e->keys + 1, --e->key_count * sizeof(e->keys[0])); }
         if (save) { e->save = false; }
@@ -350,7 +357,11 @@ static lh_void work(void *opaque)
         if (press) { ok = send_keys(e, down); }
         if (ok && save) {
             set_status(e, "сохраняю флеш…");
-            set_status(e, save_flash(e) ? "флеш сохранён" : "флеш НЕ сохранён");
+            bool saved = save_flash(e);
+            set_status(e, saved ? "флеш сохранён" : "флеш НЕ сохранён");
+            lh_os_mutex_lock(&e->lock);
+            if (!e->save) { e->saving = saved ? SAVE_DONE : SAVE_FAILED; }
+            lh_os_mutex_unlock(&e->lock);
             ok = !e->error[0];
         }
         bool changed = false;
@@ -371,6 +382,7 @@ static lh_void work(void *opaque)
     }
     lh_os_mutex_lock(&e->lock);
     e->alive = false;
+    if (e->saving == SAVE_BUSY) { e->saving = SAVE_FAILED; }
     lh_os_mutex_unlock(&e->lock);
     free(next);
 }
@@ -405,9 +417,17 @@ void emulator_keys(Emulator *e, uint32_t down)
 void emulator_save(Emulator *e)
 {
     lh_os_mutex_lock(&e->lock);
-    e->save = true;
+    e->save = e->alive;
+    e->saving = e->alive ? SAVE_BUSY : SAVE_FAILED;
     lh_os_condition_signal(&e->wake);
     lh_os_mutex_unlock(&e->lock);
+}
+SaveState emulator_save_state(Emulator *e)
+{
+    lh_os_mutex_lock(&e->lock);
+    SaveState state = e->saving;
+    lh_os_mutex_unlock(&e->lock);
+    return state;
 }
 bool emulator_frame(Emulator *e, uint32_t *pixels, unsigned *serial)
 {

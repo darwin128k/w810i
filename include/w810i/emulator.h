@@ -15,10 +15,12 @@ typedef struct EmulatorConfig {
     bool mute;
 } EmulatorConfig;
 
+typedef enum SaveState { SAVE_NONE, SAVE_BUSY, SAVE_DONE, SAVE_FAILED } SaveState;
 typedef struct Emulator Emulator;
 Emulator *emulator_start(const EmulatorConfig *config);
 void emulator_keys(Emulator *e, uint32_t down);
 void emulator_save(Emulator *e);
+SaveState emulator_save_state(Emulator *e); /* чем кончилось последнее сохранение */
 /* true — картинка новее *serial; пиксели XRGB8888, SCREEN_W x SCREEN_H. */
 bool emulator_frame(Emulator *e, uint32_t *pixels, unsigned *serial);
 /* Пустая строка — всё в порядке. */
@@ -26,7 +28,8 @@ void emulator_status(Emulator *e, char *text, size_t size);
 /* gaps — сколько раз звук прервался посреди мелодии */
 void emulator_sound_stats(Emulator *e, unsigned *packets, unsigned *loud, unsigned *gaps);
 bool emulator_alive(Emulator *e);
-void emulator_stop(Emulator *e); /* выключает телефон и освобождает всё */
+/* Дожидается начатого сохранения, выключает телефон и освобождает всё. */
+void emulator_stop(Emulator *e);
 
 /* Для проверок. */
 /* card — файл карты или NULL */
