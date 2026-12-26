@@ -107,6 +107,19 @@ static void check_touch(void)
     CHECK(touch_is_grid(screen) && touch_start(&t, screen, 30, 60, 0) == KEY_1 && touch_start(&t, screen, 30, 130, 0) == KEY_7);
     CHECK(touch_start(&t, screen, 30, 170, 0) == KEY_STAR && touch_start(&t, screen, 90, 170, 0) == KEY_0);
     CHECK(touch_start(&t, screen, 175, 195, 0) == KEY_HASH && !t.active);
+    CHECK(!touch_is_radio(screen));
+
+    int khz;
+    paint(0, 0, SCREEN_W, SCREEN_H, 210, 200, 180);
+    CHECK(!touch_is_radio(screen));
+    for (int x = 24; x <= 147; x += 3) { paint(x, 166, x + 1, 168, 70, 60, 50); }
+    CHECK(touch_is_radio(screen));
+    CHECK(touch_radio(20, 135, &khz) == KEY_LEFT && !khz && touch_radio(155, 135, &khz) == KEY_RIGHT && touch_radio(90, 135, &khz) == KEY_SELECT);
+    CHECK(touch_radio(153, 62, &khz) == KEY_UP && touch_radio(153, 99, &khz) == KEY_DOWN && touch_radio(40, 80, &khz) == KEY_NONE && !khz);
+    CHECK(touch_radio(24, 167, &khz) == KEY_NONE && khz == 87500 && touch_radio(147, 167, &khz) == KEY_NONE && khz == 108000);
+    CHECK(touch_radio(57, 180, &khz) == KEY_NONE && khz == 93000 && touch_radio(2, 167, &khz) == KEY_NONE && khz == 87500);
+    int found[4];
+    CHECK(emulator_read_stations("# 99.9 нет\n88.3 | FIP | x\n\n120 | y\n104.0 | Plaza 95 | z", found, 4) == 2 && found[0] == 88300 && found[1] == 104000);
 }
 
 static void check_json(void)

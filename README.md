@@ -73,6 +73,8 @@ flowchart LR
 **Clicking the screen.** The W810 never had a touchscreen. When you click a list item, the program
 finds the highlight bar in the picture, moves it with the arrow keys one row at a time, checks where
 it landed after each step and then presses Select. The icons of the main menu open with the number keys.
+The radio has no list, so it gets its own map: hold ‹ or › to tune, click the digits to search, click or drag
+the scale to go to a frequency. The program watches the tuner and stops at the station next to your click.
 
 When the firmware asks for something the model does not know, it stops and names the reason instead
 of guessing. That is how most of the hardware was worked out: one stop at a time.
@@ -94,6 +96,7 @@ chip platform made for a sibling phone, the W800. Getting from there to a workin
 | No USB disks | The controller turned out to be the one in TI OMAP; the model connects it to Linux as a real USB device |
 | Music stuttered | Each sound packet was timed from a late wake-up, so the delays added up |
 | Video stopped the phone | Video sets up sound a little differently, and one filter length was read as 32 bits instead of 16 |
+| Radio froze the phone for seconds when leaving a station | The download inherited blocked signals from QEMU and ignored the request to stop. Stations that are only passed no longer start one either |
 | Radio found a station and ignored it | The firmware flips the interrupt line to catch both edges and reports every other one, so the release of the line matters too |
 | Java games lagged behind the keys | Screen transfers were almost instant, so a game drew about 200 frames a second and the PC fell further and further behind |
 
@@ -138,7 +141,7 @@ At the first start choose *Start phone*, then *Phone mode* and a language.
 | Input | Action |
 | --- | --- |
 | Left button | Press a key, a menu item or a label on the screen; drag the body to move the window |
-| Wheel | Scroll up and down |
+| Wheel | Scroll up and down; tune the radio |
 | Right button | Program menu: save, files on the phone and card, play/pause, power, always on top, minimize, close |
 | Arrows, Enter | Navigation key |
 | F1, F2 | Left and right selection keys |

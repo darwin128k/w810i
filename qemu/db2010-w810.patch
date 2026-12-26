@@ -1429,10 +1429,10 @@ index a65d836..0a90295 100644
  
  bool dbfm_contains(uint32_t address, unsigned size);
 diff --git a/hw/arm/db2010-fm-radio.c b/hw/arm/db2010-fm-radio.c
-index c97399b..1591545 100644
+index c97399b..f2512a7 100644
 --- a/hw/arm/db2010-fm-radio.c
 +++ b/hw/arm/db2010-fm-radio.c
-@@ -1,179 +1,389 @@
+@@ -1,179 +1,394 @@
 -/* Compiled DB2010 component. SPDX-License-Identifier: GPL-2.0-or-later */
 +/* Philips TEA5764 FM tuner on the I2C bus and the sound of its stations.
 + * Registers follow the public TEA5764 driver of Linux. The stations come from radio.txt in the
@@ -1740,6 +1740,8 @@ index c97399b..1591545 100644
 +#define READY_FRAMES 24000
 +#define PACKET_FRAMES 960
 +#define PACKET_MS 20
++/* Starting and dropping a stream holds the phone up: stations that are only passed stay silent. */
++#define SETTLE_MS 300
 +
 +typedef struct Receiver {
 +    QemuThread thread;
@@ -1758,7 +1760,8 @@ index c97399b..1591545 100644
 +    const DB2010Pmic *pmic;
 +    struct DB2010AudioOutput *output;
 +    Receiver *receiver;
-+    int64_t next_ms;
++    int64_t next_ms, settled_ms;
++    unsigned khz;
 +} sound;
 +
 +static bool keep(Receiver *r, const int16_t *pcm, unsigned frames)
@@ -1802,6 +1805,7 @@ index c97399b..1591545 100644
 +    }
 +    return true;
 +}
++/* Not SIGTERM: the threads of QEMU block signals and curl inherits that. */
 +static void close_source(Receiver *r)
 +{
 +    qemu_mutex_lock(&r->lock);
@@ -1809,7 +1813,7 @@ index c97399b..1591545 100644
 +    r->curl = 0;
 +    qemu_mutex_unlock(&r->lock);
 +    if (r->fd >= 0) { close(r->fd); r->fd = -1; }
-+    if (curl) { kill(curl, SIGTERM); waitpid(curl, NULL, 0); }
++    if (curl) { kill(curl, SIGKILL); waitpid(curl, NULL, 0); }
 +}
 +static void decode_source(Receiver *r)
 +{
@@ -1866,7 +1870,7 @@ index c97399b..1591545 100644
 +    if (!r) { return; }
 +    qemu_mutex_lock(&r->lock);
 +    qatomic_set(&r->stop, true);
-+    if (r->curl) { kill(r->curl, SIGTERM); }
++    if (r->curl) { kill(r->curl, SIGKILL); }
 +    qemu_cond_signal(&r->room);
 +    qemu_mutex_unlock(&r->lock);
 +    qemu_thread_join(&r->thread);
@@ -1918,7 +1922,8 @@ index c97399b..1591545 100644
 +    unsigned khz = dbfr_listening_khz(sound.radio);
 +    const Station *station = khz ? station_at(khz) : NULL;
 +    if (sound.receiver && (!station || strcmp(sound.receiver->source, station->source))) { receiver_stop(); }
-+    if (station && !sound.receiver) { receiver_start(station->source); }
++    if (khz != sound.khz) { sound.khz = khz; sound.settled_ms = now + SETTLE_MS; }
++    if (station && !sound.receiver && now >= sound.settled_ms) { receiver_start(station->source); }
 +    Receiver *r = sound.receiver;
 +    /* Late ticks are repaid, a long stall is not. */
 +    if (!r || now - sound.next_ms > 200) { sound.next_ms = now; }

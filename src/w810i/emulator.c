@@ -14,6 +14,7 @@
 #include <string.h>
 
 #define PACKET_BYTES (960 * 4) /* 20 мс, 48 кГц, стерео, s16 */
+#define STATIONS 64
 #define SOUND_START 4          /* пакетов в запасе перед началом */
 #define SOUND_LIMIT 15         /* дальше лучше пропустить, чем копить задержку */
 /* Память прошивки R4EA031: код языка и признак, что телефон перезагружается ради дисков */
@@ -33,6 +34,7 @@ struct Emulator {
     lh_os_thread_t worker, listener;
     bool working, listening;
     lh_os_audio_t speaker;
+    int stations[STATIONS], station_count; /* пишет рабочий поток до первого кадра */
     lh_atomic_uint_t packets, loud, gaps;
 
     lh_os_mutex_t lock; /* всё ниже */
@@ -41,7 +43,7 @@ struct Emulator {
     unsigned key_count;
     bool save, quit, unplug, alive, powered_off;
     Restart restart; /* record пуст, пока телефон работает */
-    int usb_port;
+    int usb_port, radio;
     SaveState saving;
     Status status;
     char language[3];
@@ -231,6 +233,7 @@ static bool take_frame(Emulator *e, uint32_t *next, bool *moved)
     lh_os_mutex_lock(&e->lock);
     e->powered_off = lh_web_json_node_get_bool_or(json_get(display, "power_off"), false);
     e->usb_port = (int)lh_web_json_node_get_sint_or(json_get(display, "usb_port"), -1);
+    e->radio = (int)lh_web_json_node_get_uint_or(json_get(display, "radio_khz"), 0);
     lh_os_mutex_unlock(&e->lock);
     take_restart(e, json_text(json_get(display, "restart_record")));
     const char *hex = json_text(json_get(display, "pixels_hex"));
@@ -344,6 +347,18 @@ static lh_void listen_sound(void *opaque)
 }
 
 /* ---- рабочий поток ---- */
+/* Строки «МГц | название | адрес», решётка — примечание. */
+int emulator_read_stations(const char *text, int *khz, int limit)
+{
+    int count = 0;
+    while (text && count < limit) {
+        double mhz = strtod(text, NULL);
+        if (mhz >= 87.5 && mhz <= 108) { khz[count++] = (int)(mhz * 10 + 0.5) * 100; }
+        text = strchr(text, '\n');
+        if (text) { text++; }
+    }
+    return count;
+}
 static bool boot(Emulator *e)
 {
     const EmulatorConfig *c = &e->config;
@@ -363,6 +378,10 @@ static bool boot(Emulator *e)
     free(live);
     if (!ready) { return fail(e, MSG_NO_FOLDER, NULL); }
     free(ready);
+
+    char *radio = shell(e, "cat radio.txt 2>/dev/null || :", NULL, NULL, NULL);
+    e->station_count = emulator_read_stations(radio, e->stations, STATIONS);
+    free(radio);
 
     char program[300], machine[400], icount[32], uart[4][300], pipe[300];
     snprintf(program, sizeof(program), "%s/%s", c->work, c->qemu);
@@ -546,6 +565,22 @@ bool emulator_restart(Emulator *e, Restart *next)
     *next = e->restart;
     lh_os_mutex_unlock(&e->lock);
     return next->record[0] != 0;
+}
+int emulator_radio(Emulator *e)
+{
+    lh_os_mutex_lock(&e->lock);
+    int khz = e->radio;
+    lh_os_mutex_unlock(&e->lock);
+    return khz;
+}
+int emulator_station_near(const Emulator *e, int khz)
+{
+    int best = khz, distance = 501;
+    for (int i = 0; i < e->station_count; i++) {
+        int d = abs(e->stations[i] - khz);
+        if (d < distance) { distance = d; best = e->stations[i]; }
+    }
+    return best;
 }
 int emulator_usb_port(Emulator *e)
 {

@@ -26,6 +26,9 @@
 #define ORANGE 0xff8a20ffu
 #define PI 3.14159265f
 #define TICK_MS 10
+#define TUNE_MS 30000
+#define TUNE_NEAR_KHZ 400 /* дальше — быстрый ход */
+#define TUNE_ANSWER_MS 250
 #define FILES_WAIT_MS 90000  /* телефон включается и показывает диски */
 #define FILES_LEAVE_MS 20000 /* сам просит перезагрузку после отключения */
 
@@ -54,6 +57,10 @@ typedef struct App {
     bool off_seen;   /* на просьбу телефона уже ответили */
     KeyQueue keys;
     Touch touch;
+    int tune; /* частота, к которой ведём приёмник; 0 — не ведём */
+    Key tune_key; /* зажатая ради этого кнопка */
+    uint64_t tune_at, tune_pressed;
+    bool tune_drag; /* шкалу держат мышью */
     uint64_t changed_at; /* когда экран телефона менялся */
     float scale, k; /* точка экрана телефона и пиксель фото в единицах окна */
     int width, height;
@@ -182,9 +189,51 @@ static bool on_screen(const App *a, float x, float y)
     Box b = lcd(a);
     return x >= b.x && y >= b.y && x < b.x + b.w && y < b.y + b.h;
 }
+static void stop_tuning(App *a)
+{
+    if (a->tune && a->tune_key != KEY_NONE) { keys_release(&a->keys, a->tune_key); }
+    a->tune = 0;
+}
+static void start_tuning(App *a, int khz)
+{
+    if (!a->tune) { a->tune_key = KEY_NONE; a->tune_pressed = 0; }
+    a->tune = emulator_station_near(a->phone, khz);
+    a->tune_at = lh_os_tick_ms64();
+}
+/* Телефон умеет только шаг в 0,1 МГц и быстрый ход, пока кнопка зажата: смотрим, где он сейчас. */
+static void tune_step(App *a, uint64_t now)
+{
+    int khz = emulator_radio(a->phone), away = a->tune - khz;
+    if (!khz || (int64_t)(now - a->tune_at) > TUNE_MS || !touch_is_radio(a->screen.pixels)) { stop_tuning(a); return; }
+    Key want = abs(away) < 50 ? KEY_NONE : away > 0 ? KEY_RIGHT : KEY_LEFT;
+    bool far = abs(away) > TUNE_NEAR_KHZ;
+    if (a->tune_key != KEY_NONE) {
+        if (want == a->tune_key && far) { return; }
+        keys_release(&a->keys, a->tune_key);
+        a->tune_key = KEY_NONE;
+        a->tune_pressed = now;
+    } else if (!a->keys.count && (int64_t)(now - a->tune_pressed) > TUNE_ANSWER_MS) {
+        if (want == KEY_NONE) { if (!a->tune_drag) { stop_tuning(a); } return; }
+        if (far) { keys_press(&a->keys, want); a->tune_key = want; } else { click_key(a, want); }
+        a->tune_pressed = now;
+    }
+}
+static int tuning_at(const App *a, float x)
+{
+    int khz;
+    touch_radio((int)((x - lcd(a).x) * SCREEN_W / lcd(a).w), SCREEN_H * 3 / 4, &khz);
+    return khz;
+}
 static void touch(App *a, float x, float y)
 {
     Box b = lcd(a);
+    int row = (int)((y - b.y) * SCREEN_H / b.h), khz;
+    if (a->serial && touch_is_radio(a->screen.pixels)) {
+        Key key = touch_radio((int)((x - b.x) * SCREEN_W / b.w), row, &khz);
+        if (khz) { start_tuning(a, khz); a->tune_drag = true; return; }
+        if (key != KEY_NONE) { a->mouse = key; keys_press(&a->keys, key); return; } /* держат стрелку — держим кнопку */
+        if (row < SCREEN_H * 7 / 8) { return; }
+    }
     if (!a->serial || a->keys.count) { return; } /* прошлые нажатия ещё не дошли */
     click_key(a, touch_start(&a->touch, a->screen.pixels, (int)((x - b.x) * SCREEN_W / b.w), (int)((y - b.y) * SCREEN_H / b.h), lh_os_tick_ms64()));
 }
@@ -213,6 +262,7 @@ static void restart_now(App *a)
     disks_free(a->disks);
     a->disks = NULL;
     emulator_stop(a->phone);
+    a->tune = 0;
     keys_release_all(&a->keys);
     start_phone(a, &a->next);
 }
@@ -307,6 +357,8 @@ static void on_input(lh_self_ptr context, const lh_input_event_ptr e)
         keys_release_all(&a->keys);
         memset(a->held, 0, sizeof(a->held));
         a->mouse = KEY_NONE;
+        a->tune = 0;
+        a->tune_drag = false;
         a->menu = false;
         a->dirty = true;
         break;
@@ -320,6 +372,7 @@ static void on_input(lh_self_ptr context, const lh_input_event_ptr e)
         if (key == KEY_NONE) { break; }
         a->held[code] = key + 1;
         a->touch.active = false;
+        stop_tuning(a);
         keys_press(&a->keys, key);
         break;
     }
@@ -337,6 +390,7 @@ static void on_input(lh_self_ptr context, const lh_input_event_ptr e)
         } else if (button == lh_input_button_primary) {
             a->mouse = hit(a, x, y);
             a->touch.active = false;
+            stop_tuning(a);
             if (a->files && on_screen(a, x, y)) { close_files(a); break; }
             if (on_screen(a, x, y)) { touch(a, x, y); break; }
             if (a->mouse != KEY_NONE) { keys_press(&a->keys, a->mouse); break; }
@@ -346,6 +400,7 @@ static void on_input(lh_self_ptr context, const lh_input_event_ptr e)
     case lh_input_kind_pointer_cancel:
     case lh_input_kind_pointer_up:
         if (button != lh_input_button_primary && lh_input_event_get_kind(e) == lh_input_kind_pointer_up) { break; }
+        a->tune_drag = false;
         if (a->mouse != KEY_NONE) { keys_release(&a->keys, a->mouse); a->mouse = KEY_NONE; }
         break;
     case lh_input_kind_pointer_move: {
@@ -354,11 +409,14 @@ static void on_input(lh_self_ptr context, const lh_input_event_ptr e)
         if (item != a->menu_item || key != a->hover) { a->dirty = true; }
         a->menu_item = item;
         a->hover = key;
+        if (a->tune && a->tune_drag) { start_tuning(a, tuning_at(a, x)); }
         break;
     }
     case lh_input_kind_wheel:
         if (!a->menu && a->keys.count < 6 && lh_input_event_get_dy(e)) { /* быстрый прокрут не копит очередь */
-            click_key(a, lh_input_event_get_dy(e) > 0 ? KEY_UP : KEY_DOWN);
+            bool up = lh_input_event_get_dy(e) > 0, radio = a->serial && touch_is_radio(a->screen.pixels);
+            stop_tuning(a);
+            click_key(a, radio ? up ? KEY_RIGHT : KEY_LEFT : up ? KEY_UP : KEY_DOWN);
         }
         break;
     default: break;
@@ -422,7 +480,7 @@ static void run_script(App *a, uint64_t now)
             unsigned packets = 0, loud = 0, gaps = 0;
             emulator_sound_stats(a->phone, &packets, &loud, &gaps);
             float seconds = (now - a->stats_at) / 1000.f;
-            printf("stats fps=%.1f sound=%u/%u (%.1f/s) gaps=%u status=[%s]\n", (a->shown - a->stats_shown) / seconds, packets, loud,
+            printf("stats radio=%d fps=%.1f sound=%u/%u (%.1f/s) gaps=%u status=[%s]\n", emulator_radio(a->phone), (a->shown - a->stats_shown) / seconds, packets, loud,
                    (packets - a->stats_sound) / seconds, gaps, say(a, a->files ? files_text[a->files] : a->status.text));
             a->stats_sound = packets;
             fflush(stdout);
@@ -468,6 +526,7 @@ static void on_tick(lh_os_window_t *window, lh_ptr context)
     if (a->touch.active && !a->keys.count && !a->keys.down) {
         click_key(a, touch_step(&a->touch, a->screen.pixels, now - a->changed_at > 60, now));
     }
+    if (a->tune) { tune_step(a, now); }
     if (a->closing) { /* не сохранилось — окно остаётся, причина внизу корпуса */
         SaveState state = emulator_save_state(a->phone);
         if (state == SAVE_DONE) { finish(a); }

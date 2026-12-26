@@ -45,6 +45,9 @@ void emulator_sound_stats(Emulator *e, unsigned *packets, unsigned *loud, unsign
 bool emulator_alive(Emulator *e);
 bool emulator_powered_off(Emulator *e); /* телефон выключили его же кнопкой */
 bool emulator_restart(Emulator *e, Restart *next); /* прошивка просит перезагрузку; дальше она только ждёт */
+int emulator_radio(Emulator *e); /* частота приёмника в кГц; 0 — радио выключено */
+/* Станция из radio.txt не дальше 0,5 МГц от этой частоты, а если такой нет — сама частота. */
+int emulator_station_near(const Emulator *e, int khz);
 int emulator_usb_port(Emulator *e); /* порт, где Linux видит телефон; -1 — ещё не видит */
 void emulator_unplug(Emulator *e);  /* вынимает кабель USB */
 /* Дожидается начатого сохранения, выключает телефон и освобождает всё. */
@@ -53,6 +56,7 @@ void emulator_stop(Emulator *e);
 /* Для проверок. */
 /* card — файл карты или NULL */
 char *emulator_live_profile(const char *json, int shift, const char *card, int card_mb, const Restart *start);
+int emulator_read_stations(const char *text, int *khz, int limit);
 bool emulator_decode_frame(const char *hex, uint32_t *pixels);
 bool emulator_decode_language(const char *dump, char code[3]);
 #endif

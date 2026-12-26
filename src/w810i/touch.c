@@ -89,6 +89,29 @@ bool touch_is_grid(const uint8_t *frame)
     return busy_gaps <= 3; /* выделенный значок крупнее соседей */
 }
 
+#define RULER_Y 167
+#define RULER_X 24     /* первое деление, 87,5 МГц; дальше через 3 точки по 0,5 МГц */
+#define RULER_TICKS 42
+bool touch_is_radio(const uint8_t *frame)
+{
+    int ticks = 0;
+    for (int i = 0; i < RULER_TICKS; i++) {
+        const uint8_t *p = at(frame, RULER_X + 3 * i, RULER_Y);
+        ticks += difference(p, p - 4) > 60 && difference(p, p + 4) > 60 && difference(p - 4, p + 4) < 60;
+    }
+    return ticks >= RULER_TICKS - 4;
+}
+Key touch_radio(int x, int y, int *khz)
+{
+    *khz = 0;
+    if (y >= SOFT_Y || y < 47) { return KEY_NONE; }
+    if (y < 107) { return x < 122 ? KEY_NONE : y < 80 ? KEY_UP : KEY_DOWN; } /* сохранённые станции */
+    if (y < 154) { return x < 48 ? KEY_LEFT : x >= 132 ? KEY_RIGHT : KEY_SELECT; }
+    int at_khz = 87500 + (x - RULER_X) * 1000 / 6;
+    *khz = at_khz < 87500 ? 87500 : at_khz > 108000 ? 108000 : (at_khz + 50) / 100 * 100;
+    return KEY_NONE;
+}
+
 static int limit(int v, int max) { return v > max ? max : v < 0 ? 0 : v; }
 
 static Key move(Touch *t, TouchBar bar, uint64_t now)
