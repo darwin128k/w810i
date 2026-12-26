@@ -55,9 +55,9 @@ void text_draw(Canvas *c, float x, float y, float size, uint32_t color, const ch
 }
 void text_draw_box(Canvas *c, float x, float y, float width, float size, uint32_t color, const char *s)
 {
-    struct { const char *s; size_t bytes; } lines[6];
+    struct { const char *s; size_t bytes; } lines[8];
     int n = 0;
-    while (*s && n < 6) {
+    while (*s && n < 8) {
         const char *end = s, *best = NULL;
         for (;; end++) { /* самый длинный кусок до пробела или «_», который помещается */
             if (*end && *end != ' ' && *end != '_') { continue; }

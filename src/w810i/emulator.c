@@ -16,12 +16,19 @@
 #define PACKET_BYTES (960 * 4) /* 20 мс, 48 кГц, стерео, s16 */
 #define SOUND_START 4          /* пакетов в запасе перед началом */
 #define SOUND_LIMIT 15         /* дальше лучше пропустить, чем копить задержку */
+/* Память прошивки R4EA031: код языка и признак, что телефон перезагружается ради дисков */
+#define LANGUAGE_ADDRESS "0x4c04559c"
+#define FILES_FLAG 0x4c2e66e8
+#define RAM_START 0x4c000000
+#define WARM_FILE "input/warm.bin" /* этот признак для нового запуска */
+
+const Restart restart_for_files = {"52455345545f43415553455f52455155000000000100000000000000", true, false};
 
 struct Emulator {
     EmulatorConfig config;
     Host host;
     char keypad[256];
-    char error[256];
+    Status error; /* первая причина отказа */
     Proc *qemu, *sound;
     lh_os_thread_t worker, listener;
     bool working, listening;
@@ -32,31 +39,38 @@ struct Emulator {
     lh_os_condition_t wake;
     uint32_t keys[64];
     unsigned key_count;
-    bool save, quit, alive, powered_off, wants_files;
+    bool save, quit, unplug, alive, powered_off;
+    Restart restart; /* record пуст, пока телефон работает */
+    int usb_port;
     SaveState saving;
-    char status[256];
+    Status status;
+    char language[3];
     uint32_t pixels[SCREEN_W * SCREEN_H];
     unsigned serial;
 };
 
-static void set_status(Emulator *e, const char *text)
+static void set_status(Emulator *e, Message text, const char *detail)
 {
     lh_os_mutex_lock(&e->lock);
-    snprintf(e->status, sizeof(e->status), "%.*s", (int)sizeof(e->status) - 1, text);
+    e->status.text = text;
+    snprintf(e->status.detail, sizeof(e->status.detail), "%s", detail ? detail : "");
     lh_os_mutex_unlock(&e->lock);
 }
 static char *shell(Emulator *e, const char *script, const char *one, const char *two, const char *input)
 {
     return host_shell(&e->host, script, one, two, input, input ? strlen(input) : 0, NULL);
 }
-static bool fail(Emulator *e, const char *text)
+static bool fail(Emulator *e, Message text, const char *detail)
 {
-    if (!e->error[0]) { snprintf(e->error, sizeof(e->error), "%s", text); }
+    if (!e->error.text) {
+        e->error.text = text;
+        snprintf(e->error.detail, sizeof(e->error.detail), "%s", detail ? detail : "");
+    }
     return false;
 }
 
 /* ---- профиль ---- */
-char *emulator_live_profile(const char *json, int shift, const char *card, int card_mb)
+char *emulator_live_profile(const char *json, int shift, const char *card, int card_mb, const Restart *start)
 {
     Json *prof = json_parse(json), *timebase = json_get(prof, "timebase");
     if (!json_is(timebase, lh_web_json_kind_object)) { json_free(prof); return NULL; }
@@ -75,6 +89,19 @@ char *emulator_live_profile(const char *json, int shift, const char *card, int c
     if (card) {
         json_put_text(slot, "image", card);
         lh_web_json_node_set_sint(json_put(slot, "size_mb"), card_mb);
+    }
+    if (start->record[0]) { json_put_text(json_get(prof, "dtcm_reset_record"), "kept_hex", start->record); }
+    if (start->unplugged) { json_put_text(prof, "usb_cable", "none"); }
+    if (start->files) {
+        json_put_text(prof, "usb_cable", "linux-vhci");
+        Json *regions = json_get(prof, "regions");
+        for (Json *r = regions ? lh_web_json_node_get_first_mut(regions) : NULL; r; r = lh_web_json_node_get_next_mut(regions, r)) {
+            if (lh_web_json_node_get_uint_or(json_get(r, "address"), 0) != RAM_START) { continue; }
+            Json *seed = json_object();
+            json_put_text(seed, "file", WARM_FILE);
+            lh_web_json_node_set_sint(json_put(seed, "address"), FILES_FLAG);
+            lh_web_json_node_push_back(json_get(r, "seeds"), seed);
+        }
     }
     char *text = json_print(prof, 0);
     json_free(prof);
@@ -110,12 +137,12 @@ static Json *qmp(Emulator *e, const char *command, ...)
             lh_web_json_node_detach(result);
         } else {
             const char *why = json_text(json_get(json_get(reply, "error"), "desc"));
-            fail(e, why ? why : "эмулятор вернул непонятный ответ");
+            fail(e, MSG_BAD_REPLY, why);
         }
         json_free(reply);
         return result;
     }
-    fail(e, "эмулятор завершился, подробности в журнале");
+    fail(e, MSG_EXITED, NULL);
     return NULL;
 }
 static bool qmp_ok(Emulator *e, Json *result)
@@ -129,7 +156,7 @@ static Json *property(Emulator *e, const char *path, const char *name)
 {
     Json *result = qmp(e, "qom-get", "path", path, "property", name, NULL);
     Json *inner = json_parse(json_text(result));
-    if (result && !inner) { fail(e, "эмулятор вернул непонятный ответ"); }
+    if (result && !inner) { fail(e, MSG_BAD_REPLY, NULL); }
     json_free(result);
     return inner;
 }
@@ -175,14 +202,37 @@ bool emulator_decode_frame(const char *hex, uint32_t *pixels)
     }
     return true;
 }
+/* Число из ответа команды xp: «адрес: 0x00000001». */
+static uint32_t read_word(Emulator *e, uint32_t address)
+{
+    char command[32];
+    unsigned value = 0;
+    snprintf(command, sizeof(command), "xp /1xw 0x%x", address);
+    Json *result = qmp(e, "human-monitor-command", "command-line", command, NULL);
+    const char *dump = json_text(result);
+    if (!dump || sscanf(dump, "%*x: %x", &value) != 1) { value = 0; }
+    json_free(result);
+    return value;
+}
+static void take_restart(Emulator *e, const char *record)
+{
+    Restart next = {0};
+    if (!record || strlen(record) != sizeof(next.record) - 1 || e->restart.record[0]) { return; }
+    memcpy(next.record, record, sizeof(next.record));
+    next.files = read_word(e, FILES_FLAG) == 1;
+    lh_os_mutex_lock(&e->lock);
+    e->restart = next;
+    lh_os_mutex_unlock(&e->lock);
+}
 static bool take_frame(Emulator *e, uint32_t *next, bool *moved)
 {
     Json *display = property(e, "/machine", "display");
     if (!display) { return false; }
     lh_os_mutex_lock(&e->lock);
     e->powered_off = lh_web_json_node_get_bool_or(json_get(display, "power_off"), false);
-    e->wants_files = lh_web_json_node_get_bool_or(json_get(display, "file_transfer"), false);
+    e->usb_port = (int)lh_web_json_node_get_sint_or(json_get(display, "usb_port"), -1);
     lh_os_mutex_unlock(&e->lock);
+    take_restart(e, json_text(json_get(display, "restart_record")));
     const char *hex = json_text(json_get(display, "pixels_hex"));
     if (emulator_decode_frame(hex, next) && memcmp(next, e->pixels, sizeof(e->pixels))) {
         lh_os_mutex_lock(&e->lock);
@@ -193,6 +243,26 @@ static bool take_frame(Emulator *e, uint32_t *next, bool *moved)
     }
     json_free(display);
     return true;
+}
+/* Ответ команды xp: «адрес: 0x65 0x6e 0x00». */
+bool emulator_decode_language(const char *dump, char code[3])
+{
+    unsigned a, b, c;
+    if (!dump || sscanf(dump, "%*x: %x %x %x", &a, &b, &c) != 3) { return false; }
+    if (a < 'a' || a > 'z' || b < 'a' || b > 'z' || c) { return false; }
+    code[0] = (char)a; code[1] = (char)b; code[2] = 0;
+    return true;
+}
+static bool take_language(Emulator *e)
+{
+    Json *result = qmp(e, "human-monitor-command", "command-line", "xp /3xb " LANGUAGE_ADDRESS, NULL);
+    char code[3];
+    if (emulator_decode_language(json_text(result), code)) {
+        lh_os_mutex_lock(&e->lock);
+        memcpy(e->language, code, sizeof(code));
+        lh_os_mutex_unlock(&e->lock);
+    }
+    return qmp_ok(e, result);
 }
 static bool send_keys(Emulator *e, uint32_t down)
 {
@@ -278,16 +348,20 @@ static bool boot(Emulator *e)
 {
     const EmulatorConfig *c = &e->config;
     char *stored = shell(e, "cat \"input/fw-$1.json\"", c->variant, NULL, NULL);
-    if (!stored) { return fail(e, "нет такого варианта прошивки или недоступна папка эмулятора"); }
+    if (!stored) { return fail(e, MSG_NO_PHONE, NULL); }
     char card[400];
     snprintf(card, sizeof(card), "%s/cards/%s.img", c->work, c->variant);
-    char *live = emulator_live_profile(stored, c->shift, c->card_mb ? card : NULL, c->card_mb);
+    char *live = emulator_live_profile(stored, c->shift, c->card_mb ? card : NULL, c->card_mb, &c->start);
     free(stored);
-    if (!live) { return fail(e, "профиль прошивки повреждён"); }
+    if (!live) { return fail(e, MSG_BAD_PROFILE, NULL); }
+    char *port = shell(e, "[ -z \"$1\" ] || { printf '\\1\\0\\0\\0' > " WARM_FILE "; modprobe -a vhci-hcd usb-storage 2>/dev/null; "
+                          "[ -w /sys/devices/platform/vhci_hcd.0/attach ]; }", c->start.files ? "1" : "", NULL, NULL);
+    if (!port) { free(live); return fail(e, MSG_NO_USB, NULL); }
+    free(port);
     char *ready = shell(e, "set -e; mkdir -p cards \"live-$1\"; cd \"live-$1\"; rm -f sound.in sound.out; "
                            "mkfifo sound.in sound.out; cat > \"../input/live-$1.json\"", c->variant, NULL, live);
     free(live);
-    if (!ready) { return fail(e, "не удалось подготовить папку запуска"); }
+    if (!ready) { return fail(e, MSG_NO_FOLDER, NULL); }
     free(ready);
 
     char program[300], machine[400], icount[32], uart[4][300], pipe[300];
@@ -305,17 +379,17 @@ static bool boot(Emulator *e)
         "-icount", icount, "-nodefaults", "-display", "none", "-monitor", "none", "-serial", "none",
         "-chardev", uart[0], "-chardev", uart[1], "-chardev", uart[2], "-chardev", uart[3], "-chardev", pipe,
         "-chardev", "file,id=qmp,path=/dev/fd/3,input-path=/dev/fd/0", "-mon", "chardev=qmp,mode=control", NULL};
-    if (!(e->qemu = host_start(&e->host, c->log, command))) { return fail(e, "не удалось запустить эмулятор"); }
+    if (!(e->qemu = host_start(&e->host, c->log, command))) { return fail(e, MSG_NO_EMULATOR, NULL); }
     char out[300];
     snprintf(out, sizeof(out), "live-%s/sound.out", c->variant);
     const char *cat[] = {"cat", out, NULL};
     e->sound = host_start(&e->host, NULL, cat);
     e->listening = e->sound && lh_os_thread_start(&e->listener, listen_sound, e, -1, 0);
     if (!e->listening) {
-        return fail(e, "не удалось открыть канал звука");
+        return fail(e, MSG_NO_SOUND, NULL);
     }
     if (!qmp_ok(e, qmp(e, "qmp_capabilities", NULL))) { return false; }
-    return find_keypad(e, "/machine", 0) || fail(e, "в модели нет клавиатуры");
+    return find_keypad(e, "/machine", 0) || fail(e, MSG_NO_KEYPAD, NULL);
 }
 static bool check_running(Emulator *e, bool *stopped)
 {
@@ -328,9 +402,7 @@ static bool check_running(Emulator *e, bool *stopped)
     Json *summary = property(e, "/machine", "summary");
     if (!summary) { return false; }
     const char *why = json_text(json_get(json_get(summary, "stop"), "reason"));
-    char text[256];
-    snprintf(text, sizeof(text), "ОСТАНОВ: %s", why ? why : "причина неизвестна");
-    set_status(e, text);
+    set_status(e, MSG_STOPPED, why);
     json_free(summary);
     return true;
 }
@@ -340,27 +412,30 @@ static lh_void work(void *opaque)
     uint32_t *next = malloc(sizeof(e->pixels));
     uint64_t moved = 0, checked = 0;
     bool ok = boot(e), stopped = false;
-    if (ok) { set_status(e, ""); }
+    if (ok) { set_status(e, MSG_NONE, NULL); }
     while (ok) {
         lh_os_mutex_lock(&e->lock);
-        if (!e->key_count && !e->save && !e->quit) { /* пока картинка меняется, опрашиваем чаще */
+        if (!e->key_count && !e->save && !e->quit && !e->unplug) { /* пока картинка меняется, опрашиваем чаще */
             lh_os_condition_wait_for(&e->wake, &e->lock, lh_os_tick_ms64() - moved < 1000 ? 5 : 30);
         }
         bool quit = e->quit && !e->save, save = !e->key_count && e->save, press = e->key_count > 0;
         uint32_t down = e->keys[0];
         if (press) { memmove(e->keys, e->keys + 1, --e->key_count * sizeof(e->keys[0])); }
         if (save) { e->save = false; }
+        bool unplug = e->unplug;
+        e->unplug = false;
         lh_os_mutex_unlock(&e->lock);
         if (quit) { break; }
         if (press) { ok = send_keys(e, down); }
+        if (ok && unplug) { ok = qmp_ok(e, qmp(e, "qom-set", "path", "/machine", "property", "usb-cable", "value", "out", NULL)); }
         if (ok && save) {
-            set_status(e, "сохраняю флеш…");
+            set_status(e, MSG_SAVING, NULL);
             bool saved = save_flash(e);
-            set_status(e, saved ? "флеш сохранён" : "флеш НЕ сохранён");
+            set_status(e, saved ? MSG_SAVED : MSG_SAVE_FAILED, NULL);
             lh_os_mutex_lock(&e->lock);
             if (!e->save) { e->saving = saved ? SAVE_DONE : SAVE_FAILED; }
             lh_os_mutex_unlock(&e->lock);
-            ok = !e->error[0];
+            ok = !e->error.text;
         }
         bool changed = false;
         ok = ok && take_frame(e, next, &changed);
@@ -368,15 +443,13 @@ static lh_void work(void *opaque)
         if (changed) { moved = now; }
         if (ok && now - checked >= 500) {
             checked = now;
-            ok = check_running(e, &stopped);
+            ok = check_running(e, &stopped) && take_language(e);
         }
     }
     if (ok) {
         qmp_ok(e, qmp(e, "quit", NULL));
     } else {
-        char text[sizeof(e->status) + 32];
-        snprintf(text, sizeof(text), "ошибка: %s", e->error);
-        set_status(e, text);
+        set_status(e, e->error.text, e->error.detail);
     }
     lh_os_mutex_lock(&e->lock);
     e->alive = false;
@@ -392,13 +465,14 @@ Emulator *emulator_start(const EmulatorConfig *config)
     e->config = *config;
     e->host = (Host){.work = config->work, .distro = config->distro};
     e->alive = true;
+    e->usb_port = -1;
     lh_os_mutex_init(&e->lock);
     lh_os_condition_init(&e->wake);
     lh_os_thread_init(&e->worker);
     lh_os_thread_init(&e->listener);
     lh_os_audio_init(&e->speaker);
     bool ready = lh_os_mutex_open(&e->lock) && lh_os_condition_open(&e->wake);
-    snprintf(e->status, sizeof(e->status), "включается…");
+    e->status.text = MSG_STARTING;
     if (!config->mute) { lh_os_audio_open(&e->speaker, 48000, 2); } /* без звука телефон тоже работает */
     e->working = ready && lh_os_thread_start(&e->worker, work, e, -1, 0);
     if (!e->working) { e->alive = false; }
@@ -438,11 +512,18 @@ bool emulator_frame(Emulator *e, uint32_t *pixels, unsigned *serial)
     lh_os_mutex_unlock(&e->lock);
     return fresh;
 }
-void emulator_status(Emulator *e, char *text, size_t size)
+void emulator_status(Emulator *e, Status *status)
 {
     lh_os_mutex_lock(&e->lock);
-    snprintf(text, size, "%s", e->status);
+    *status = e->status;
     lh_os_mutex_unlock(&e->lock);
+}
+bool emulator_language(Emulator *e, char code[3])
+{
+    lh_os_mutex_lock(&e->lock);
+    memcpy(code, e->language, sizeof(e->language));
+    lh_os_mutex_unlock(&e->lock);
+    return code[0] != 0;
 }
 void emulator_sound_stats(Emulator *e, unsigned *packets, unsigned *loud, unsigned *gaps)
 {
@@ -459,7 +540,27 @@ static bool ask(Emulator *e, const bool *flag)
 }
 bool emulator_alive(Emulator *e) { return ask(e, &e->alive); }
 bool emulator_powered_off(Emulator *e) { return ask(e, &e->powered_off); }
-bool emulator_wants_files(Emulator *e) { return ask(e, &e->wants_files); }
+bool emulator_restart(Emulator *e, Restart *next)
+{
+    lh_os_mutex_lock(&e->lock);
+    *next = e->restart;
+    lh_os_mutex_unlock(&e->lock);
+    return next->record[0] != 0;
+}
+int emulator_usb_port(Emulator *e)
+{
+    lh_os_mutex_lock(&e->lock);
+    int port = e->usb_port;
+    lh_os_mutex_unlock(&e->lock);
+    return port;
+}
+void emulator_unplug(Emulator *e)
+{
+    lh_os_mutex_lock(&e->lock);
+    e->unplug = true;
+    lh_os_condition_signal(&e->wake);
+    lh_os_mutex_unlock(&e->lock);
+}
 void emulator_stop(Emulator *e)
 {
     if (!e) { return; }

@@ -1,8 +1,10 @@
 /* Проверки без эмулятора: кнопки, очередь нажатий, процессы, профиль, кадр. */
-#include "w810i/card.h"
+#include "w810i/disks.h"
 #include "w810i/emulator.h"
 #include "w810i/host.h"
 #include "w810i/json.h"
+#include "../src/w810i/font.h"
+#include <lh/core/str/utf8.h>
 #include "w810i/mbn.h"
 #include "w810i/proc.h"
 #include "w810i/touch.h"
@@ -127,6 +129,30 @@ static void check_json(void)
     json_free(NULL);
 }
 
+static void check_messages(void)
+{
+    CHECK(language_by_code("en") == LANG_EN && language_by_code("tr") == LANG_TR && language_by_code("ru") == LANG_RU);
+    CHECK(language_by_code("zu") == LANG_EN && language_by_code("") == LANG_EN);
+    for (int m = 0; m < MSG_COUNT; m++) {
+        for (int l = 0; l < LANG_COUNT; l++) {
+            const char *s = message_text((Language)l, (Message)m);
+            if (!s || (m && !*s)) { printf("нет перевода: %d, язык %d\n", m, l); bad++; continue; }
+            while (*s) { /* каждая буква есть в шрифте */
+                uint32_t code = lh_str_utf8_get_next_code(&s);
+                bool found = false;
+                for (size_t i = 0; i < sizeof(font_glyphs) / sizeof(*font_glyphs); i++) { found |= font_glyphs[i].code == code; }
+                if (!found) { printf("нет буквы U+%04X\n", (unsigned)code); bad++; }
+            }
+        }
+    }
+    CHECK(!message_is_fatal(MSG_SAVE_FAILED) && message_is_fatal(MSG_STOPPED) && message_is_fatal(MSG_NO_KEYPAD));
+    for (int i = 0; i < KEY_COUNT; i++) { CHECK(!key_info[i].label == (key_info[i].text != MSG_NONE)); }
+    char code[3] = "";
+    CHECK(emulator_decode_language("000000004c04559c: 0x74 0x72 0x00\r\n", code) && !strcmp(code, "tr"));
+    CHECK(!emulator_decode_language("000000004c04559c: 0x00 0x00 0x00\r\n", code) && !strcmp(code, "tr"));
+    CHECK(!emulator_decode_language("Cannot access memory", code) && !emulator_decode_language(NULL, code));
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "--echo")) { /* мы же в роли дочернего процесса */
@@ -147,11 +173,11 @@ int main(int argc, char **argv)
     CHECK(key_at(800, 900) == KEY_NONE && key_at(0, 0) == KEY_NONE);
 
     char folder[200];
-    card_folder(&(Host){.work = "/root/w810/work", .distro = "Ubuntu"}, "desk", folder, sizeof(folder));
+    disks_folder(&(Host){.work = "/root/w810/work", .distro = "Ubuntu"}, "desk", folder, sizeof(folder));
 #ifdef _WIN32
-    CHECK(!strcmp(folder, "\\\\wsl.localhost\\Ubuntu\\root\\w810\\work\\files\\desk\\Memory Stick"));
+    CHECK(!strcmp(folder, "\\\\wsl.localhost\\Ubuntu\\root\\w810\\work\\files\\desk"));
 #else
-    CHECK(!strcmp(folder, "/root/w810/work/files/desk/Memory Stick"));
+    CHECK(!strcmp(folder, "/root/w810/work/files/desk"));
 #endif
 
     KeyQueue q = {0};
@@ -195,16 +221,21 @@ int main(int argc, char **argv)
     if (p) { int code = 0; CHECK(proc_wait(p, 5000, &code) && code == 127); proc_free(p); }
 
     char *live = emulator_live_profile("{\"entry\":4276123456,\"instruction_limit\":8000000000,\"record_diagnostics\":true,"
-        "\"timebase\":{\"profile\":\"x\",\"icount_shift\":6},\"a\":{\"latency_ns\":128},\"b\":{\"latency_ns\":500}}", 3, "/c.img", 64);
+        "\"dtcm_reset_record\":{\"size\":28},\"regions\":[{\"address\":1,\"seeds\":[]},{\"address\":1275068416,\"seeds\":[]}],"
+        "\"timebase\":{\"profile\":\"x\",\"icount_shift\":6},\"a\":{\"latency_ns\":128},\"b\":{\"latency_ns\":500}}", 3, "/c.img", 64, &restart_for_files);
     Json *j = json_parse(live);
     CHECK(live && strstr(live, "\"entry\":4276123456") && !strstr(live, "instruction_limit"));
     CHECK(live && strstr(live, "\"icount_shift\":3") && strstr(live, "\"latency_ns\":16") && strstr(live, "\"latency_ns\":500"));
     CHECK(!lh_web_json_node_get_bool_or(json_get(j, "record_diagnostics"), true) && !lh_web_json_node_get_bool_or(json_get(j, "research_guards"), true));
     CHECK(live && strstr(live, "\"memorystick_slot\":{\"profile\":\"pro-card\",\"image\":\"/c.img\",\"size_mb\":64}"));
+    CHECK(strlen(restart_for_files.record) == 56 && live && strstr(live, restart_for_files.record));
+    CHECK(live && strstr(live, "\"usb_cable\":\"linux-vhci\"") && strstr(live, "{\"address\":1,\"seeds\":[]}"));
+    CHECK(live && strstr(live, "{\"address\":1275068416,\"seeds\":[{\"file\":\"input/warm.bin\",\"address\":1278109416}]}"));
     json_free(j);
     free(live);
-    CHECK(!emulator_live_profile("{oops", 3, NULL, 0));
+    CHECK(!emulator_live_profile("{oops", 3, NULL, 0, &(Restart){0}));
 
+    check_messages();
     check_json();
     check_firmware();
     check_touch();

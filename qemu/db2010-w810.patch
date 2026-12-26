@@ -398,7 +398,7 @@ index 9d47897..9cbada0 100644
  void db2010_audio_output_free(DB2010AudioOutput *out);
  #endif
 diff --git a/hw/arm/db2010-bus-wiring.c b/hw/arm/db2010-bus-wiring.c
-index 58e80e0..7d8b7b4 100644
+index 58e80e0..0062f10 100644
 --- a/hw/arm/db2010-bus-wiring.c
 +++ b/hw/arm/db2010-bus-wiring.c
 @@ -155,7 +155,7 @@ void db2010_register_owners(DB2010MachineState *s)
@@ -410,7 +410,7 @@ index 58e80e0..7d8b7b4 100644
          add_owner(s, "nor", map, db2010_nor_bus_access, s->nor, 3);
          db2010_bus_owner(&s->bus, map->claims[0].address, 1)->prepare_native = db2010_nor_prepare;
      }
-@@ -188,8 +188,38 @@ void db2010_register_owners(DB2010MachineState *s)
+@@ -188,8 +188,45 @@ void db2010_register_owners(DB2010MachineState *s)
          const DB2010RegMap *map = db2010_power_map();
          add_owner(s, "power-hold", map, db2010_power_access, s->power, 15);
      }
@@ -419,6 +419,12 @@ index 58e80e0..7d8b7b4 100644
 +            .widths = DB_WIDTH8 | DB_WIDTH16 | DB_WIDTH32, .alignment = 1, .readable = true, .writable = true};
 +        const char *fault = db2010_bus_add(&s->bus, "memorystick", &stick, 1, dbms_access, &s->bank->mstick, 3);
 +        if (fault) { error_report("db2010: MemoryStick: %s", fault); exit(EXIT_FAILURE); }
++    }
++    if (s->bank->usb) {
++        static const DB2010RegisterSpec usb = {.address = 0xfd000000, .span = 0x100,
++            .widths = DB_WIDTH8 | DB_WIDTH16 | DB_WIDTH32, .alignment = 1, .readable = true, .writable = true};
++        const char *fault = db2010_bus_add(&s->bus, "usb", &usb, 1, dbusb_access, s->bank->usb, 3);
++        if (fault) { error_report("db2010: USB: %s", fault); exit(EXIT_FAILURE); }
 +    }
 +    if (w810_edsp_enabled()) {
 +        static const DB2010RegisterSpec edsp[] = {
@@ -444,6 +450,7 @@ index 58e80e0..7d8b7b4 100644
      for (unsigned i = 0; i < s->bank->registers->len; i++) {
          DB2010Register *r = g_ptr_array_index(s->bank->registers, i);
 +        if (s->bank->mstick.present && r->address >> 12 == 0xfc010) { continue; }
++        if (s->bank->usb && r->address >> 8 == 0xfd0000) { continue; }
 +        if ((s->w810_kgen4_trace || w810_kg3_enabled()) &&
 +            r->address >= 0xf9030000 && r->address < 0xf9031000) { continue; }
          if (s->has_f500_control && r->address == dbfc_map()->claims[0].address) { continue; }
@@ -497,14 +504,15 @@ index f3ac048..86300a7 100644
      if (s->has_nand && !cp_nand(c, s->nand)) { return false; }
      return !c->invalid && !qemu_file_get_error(c->file);
 diff --git a/hw/arm/db2010-components.h b/hw/arm/db2010-components.h
-index 94b9a7f..8c318d8 100644
+index 94b9a7f..138db9f 100644
 --- a/hw/arm/db2010-components.h
 +++ b/hw/arm/db2010-components.h
-@@ -3,8 +3,12 @@
+@@ -3,8 +3,13 @@
  #define DB2010_COMPONENTS_H
  #include "db2010-links.h"
  #include "db2010-keypad.h"
 +#include "db2010-mstick.h"
++#include "db2010-usb.h"
  #include "db2010-bus.h"
  #include "db2010-timer.h"
 +/* Bus time of one 16-byte burst: about 10 MB/s, 8 ms for a full screen. An
@@ -513,7 +521,7 @@ index 94b9a7f..8c318d8 100644
  typedef struct DB2010F500Control DB2010F500Control;
  typedef struct DB2010Nand DB2010Nand;
  #include "db2010-dma.h"
-@@ -43,6 +47,7 @@ typedef struct DB2010Power {
+@@ -43,6 +48,7 @@ typedef struct DB2010Power {
      uint32_t initial_power;
      uint32_t power_mask;
      bool allow_startup_release;
@@ -521,7 +529,7 @@ index 94b9a7f..8c318d8 100644
      unsigned startup_releases;
  } DB2010Power;
  typedef struct DB2010Startup {
-@@ -56,6 +61,7 @@ typedef struct DB2010Uart {
+@@ -56,6 +62,7 @@ typedef struct DB2010Uart {
      uint64_t uart_bytes[4];
      bool bluetooth_enabled, bluetooth_error_peer, bluetooth_rx_timeout;
      uint16_t bluetooth_mask;
@@ -529,7 +537,7 @@ index 94b9a7f..8c318d8 100644
      uint8_t bluetooth_tx_pos, bluetooth_rx_pos, bluetooth_command;
      uint8_t bluetooth_ack_level; /* Configuration, not runtime state. */
      uint16_t bluetooth_opcode;
-@@ -69,6 +75,7 @@ typedef struct DB2010Uart {
+@@ -69,6 +76,7 @@ typedef struct DB2010Uart {
      uint16_t data_presence_events;
      uint64_t data_cable_transitions;
      bool data_enabled, data_mode_known, data_timeout, data_autobaud;
@@ -537,22 +545,24 @@ index 94b9a7f..8c318d8 100644
      uint16_t data_mode, data_mask, data_head, data_count;
      uint8_t data_rx[256], data_training;
      uint64_t data_rx_bytes, data_received, data_autobauds;
-@@ -97,10 +104,14 @@ typedef struct DB2010RegisterBank {
+@@ -97,10 +105,16 @@ typedef struct DB2010RegisterBank {
      bool has_serial, data_uart_flow;
      uint32_t serial_levels;
      bool has_memorystick_slot;
 +    DB2010Mstick mstick;
++    DB2010Usb *usb; /* NULL: registers without a controller behind them */
      bool has_f500;
      uint64_t f500_commands;
      DB2010Timer *timer;
 +    bool tuner_low; /* GPIO 4: INTX of the FM tuner, idle high */
-+    bool usb_transfer; /* the phone waits for a computer in the file transfer mode */
++    bool restart; /* the firmware asked the watchdog to restart the phone */
  } DB2010RegisterBank;
 +void db2010_bank_tuner_intx(void *bank, bool low);
++void db2010_bank_usb_event(void *bank, DB2010UsbLine line);
  typedef struct DB2010Display {
      bool omit_diagnostics;
      bool has_pdi;
-@@ -177,7 +188,7 @@ void display_dma_advance(DB2010Display *s);
+@@ -177,7 +191,7 @@ void display_dma_advance(DB2010Display *s);
  const DB2010RegMap *db2010_controller_map(void);
  const DB2010RegMap *db2010_region_map(void);
  const DB2010RegMap *db2010_absent_map(void);
@@ -562,7 +572,7 @@ index 94b9a7f..8c318d8 100644
  const DB2010RegMap *db2010_startup_map(void);
  const DB2010RegMap *db2010_uart_map(void);
 diff --git a/hw/arm/db2010-config.c b/hw/arm/db2010-config.c
-index 053caee..739fd32 100644
+index 053caee..d4d385f 100644
 --- a/hw/arm/db2010-config.c
 +++ b/hw/arm/db2010-config.c
 @@ -113,7 +113,7 @@ void load_register_contracts(DB2010MachineState *s, QDict *state)
@@ -585,17 +595,20 @@ index 053caee..739fd32 100644
          exit(EXIT_FAILURE);
      }
      s->instruction_limited = qdict_haskey(state, "instruction_limit");
-@@ -301,15 +301,20 @@ void load_state(DB2010MachineState *s)
+@@ -301,15 +301,27 @@ void load_state(DB2010MachineState *s)
      if (qdict_haskey(state, "dtcm_reset_record")) {
          QDict *record = qobject_to(QDict, qdict_get(state, "dtcm_reset_record"));
          const char *profile = record ? qdict_get_try_str(record, "profile") : NULL;
+-        if (!record || qdict_size(record) != 4 || !profile ||
+-            strcmp(profile, "cold-zero-reset-record") ||
+-            input_uint(record, "address", UINT32_MAX) != 0x42000604 ||
 +        bool w810_record = profile && !strcmp(profile, "cold-zero-w810-reset-record");
 +        bool r4ea031 = profile && !strcmp(profile, "cold-zero-w810-r4ea031-reset-record");
 +        w810_record |= r4ea031;
 +        uint32_t offset = r4ea031 ? 0xffcc : w810_record ? 0xff48 : 0x604;
-         if (!record || qdict_size(record) != 4 || !profile ||
--            strcmp(profile, "cold-zero-reset-record") ||
--            input_uint(record, "address", UINT32_MAX) != 0x42000604 ||
++        const char *kept = record ? qdict_get_try_str(record, "kept_hex") : NULL;
++        if (!record || qdict_size(record) != 4 + (kept != NULL) || !profile ||
++            (kept && strlen(kept) != 2 * sizeof(s->dtcm_reset_record)) ||
 +            (!w810_record && strcmp(profile, "cold-zero-reset-record")) ||
 +            input_uint(record, "address", UINT32_MAX) != 0x42000000 + offset ||
              input_uint(record, "size", UINT32_MAX) != 28 ||
@@ -603,12 +616,17 @@ index 053caee..739fd32 100644
              error_report("db2010: unsupported DTCM reset-record cold input");
              exit(EXIT_FAILURE);
          }
++        for (unsigned i = 0; kept && i < sizeof(s->dtcm_reset_record); i++) {
++            int high = g_ascii_xdigit_value(kept[2 * i]), low = g_ascii_xdigit_value(kept[2 * i + 1]);
++            if (high < 0 || low < 0) { error_report("db2010: invalid kept reset record"); exit(EXIT_FAILURE); }
++            s->dtcm_reset_record[i] = high << 4 | low;
++        }
          s->cold_zero_reset_record = true;
 +        s->dtcm_reset_offset = offset;
      }
      if (qdict_haskey(state, "f500_control")) {
          QDict *fc = qobject_to(QDict, qdict_get(state, "f500_control"));
-@@ -362,9 +367,10 @@ void load_state(DB2010MachineState *s)
+@@ -362,9 +374,10 @@ void load_state(DB2010MachineState *s)
      if (qdict_haskey(state, "fa_mailbox_tx")) {
          QDict *m = qobject_to(QDict, qdict_get(state, "fa_mailbox_tx"));
          const char *profile = m ? qdict_get_try_str(m, "profile") : NULL;
@@ -620,7 +638,7 @@ index 053caee..739fd32 100644
          s->fa->has_fa_mailbox = true; declare_mmio_page(s, 0xfa040000);
      }
      if (qdict_haskey(state, "fa_transfer")) {
-@@ -420,6 +426,46 @@ void load_state(DB2010MachineState *s)
+@@ -420,6 +433,46 @@ void load_state(DB2010MachineState *s)
          }
          s->synthetic_sha = true;
      }
@@ -667,7 +685,7 @@ index 053caee..739fd32 100644
      if (qdict_haskey(state, "synthetic_kgen")) {
          QDict *kgen = qobject_to(QDict, qdict_get(state, "synthetic_kgen"));
          const char *profile = kgen ? qdict_get_try_str(kgen, "profile") : NULL;
-@@ -431,6 +477,14 @@ void load_state(DB2010MachineState *s)
+@@ -431,6 +484,14 @@ void load_state(DB2010MachineState *s)
          s->synthetic_kgen = true;
          s->kgen_final = !strcmp(profile, "sha1-le92-init-update-final-8040");
      }
@@ -682,7 +700,7 @@ index 053caee..739fd32 100644
      if (qdict_haskey(state, "nand")) {
          QDict *nand = qobject_to(QDict, qdict_get(state, "nand"));
          const char *profile = nand ? qdict_get_try_str(nand, "profile") : NULL;
-@@ -535,7 +589,7 @@ void load_state(DB2010MachineState *s)
+@@ -535,7 +596,7 @@ void load_state(DB2010MachineState *s)
      if (qdict_haskey(state, "i2c_controller")) {
          QDict *i2c = qobject_to(QDict, qdict_get(state, "i2c_controller"));
          const char *profile = i2c ? qdict_get_try_str(i2c, "profile") : NULL;
@@ -691,7 +709,7 @@ index 053caee..739fd32 100644
          if (!i2c || qdict_size(i2c) != (register_reads ? 7 + qdict_haskey(i2c, "post_startup") + qdict_haskey(i2c, "post_startup_repeat_from") + qdict_haskey(i2c, "post_startup_writes") + qdict_haskey(i2c, "post_startup_reads") + qdict_haskey(i2c, "polled_startup_adc") + qdict_haskey(i2c, "sampled_battery_adc") + qdict_haskey(i2c, "audio_write_latches") + qdict_haskey(i2c, "control45_write_latch") + qdict_haskey(i2c, "control_b1_write_latch") + qdict_haskey(i2c, "control36_37_write_latches") + qdict_haskey(i2c, "vibrator_write_latch") : profile && !strcmp(profile, "marita-polled-byte-power-status-inputs") ? 6 : 5) || !profile ||
              (strcmp(profile, "marita-polled-byte") &&
               strcmp(profile, "marita-polled-byte-async-init-capture") &&
-@@ -650,9 +704,9 @@ void load_state(DB2010MachineState *s)
+@@ -650,9 +711,9 @@ void load_state(DB2010MachineState *s)
          s->i2c->pmic->config.complete_power_init = s->i2c->pmic->config.read_power_status ||
              !strcmp(profile, "marita-polled-byte-power-init-sequence");
          s->i2c->pmic->config.capture_async_power = s->i2c->pmic->config.complete_power_init ||
@@ -703,7 +721,7 @@ index 053caee..739fd32 100644
          if (register_reads && qdict_haskey(i2c, "post_startup")) {
              QList *ops = qobject_to(QList, qdict_get(i2c, "post_startup"));
              if (!ops || !qlist_size(ops) || qlist_size(ops) > 32) {
-@@ -847,7 +901,10 @@ void load_state(DB2010MachineState *s)
+@@ -847,11 +908,22 @@ void load_state(DB2010MachineState *s)
      if (qdict_haskey(state, "memorystick_slot")) {
          QDict *slot = qobject_to(QDict, qdict_get(state, "memorystick_slot"));
          const char *profile = slot ? qdict_get_try_str(slot, "profile") : NULL;
@@ -715,7 +733,19 @@ index 053caee..739fd32 100644
              error_report("db2010: unsupported MemoryStick slot profile"); exit(EXIT_FAILURE);
          }
          s->bank->has_memorystick_slot = true;
-@@ -880,12 +937,12 @@ void load_state(DB2010MachineState *s)
+     }
++    if (qdict_haskey(state, "usb_cable")) {
++        const char *cable = qdict_get_try_str(state, "usb_cable");
++        if (g_strcmp0(cable, "linux-vhci") && g_strcmp0(cable, "none")) {
++            error_report("db2010: unsupported USB cable"); exit(EXIT_FAILURE);
++        }
++        s->bank->usb = dbusb_new(db2010_bank_usb_event, s->bank, strcmp(cable, "none"));
++        declare_mmio_page(s, 0xfd000000);
++    }
+     if (qdict_haskey(state, "uart_transmit")) {
+         QDict *uart = qobject_to(QDict, qdict_get(state, "uart_transmit"));
+         const char *profile = uart ? qdict_get_try_str(uart, "profile") : NULL;
+@@ -880,12 +952,12 @@ void load_state(DB2010MachineState *s)
              g_strcmp0(qdict_get_try_str(bt, "profile"), "uart3-h4-init-failure") ||
              (!peer || (strcmp(peer, "silent") && strcmp(peer, "command-error-03") &&
                         strcmp(peer, "baud-ack-errors") && strcmp(peer, "setup-ack-errors") &&
@@ -730,7 +760,7 @@ index 053caee..739fd32 100644
              !strcmp(peer, "init-ack-errors") ? 3 :
              !strcmp(peer, "setup-ack-errors") ? 2 : !strcmp(peer, "baud-ack-errors") ? 1 : 0;
          s->timer->config.bluetooth_route = true;
-@@ -893,20 +950,24 @@ void load_state(DB2010MachineState *s)
+@@ -893,20 +965,24 @@ void load_state(DB2010MachineState *s)
      if (qdict_haskey(state, "simif")) {
          QDict *sim=qobject_to(QDict,qdict_get(state,"simif"));
          if (!sim || qdict_size(sim)!=2 ||
@@ -757,7 +787,7 @@ index 053caee..739fd32 100644
          declare_mmio_page(s, 0xfb010000);
      }
      if (qdict_haskey(state, "timer_irq")) {
-@@ -1068,6 +1129,21 @@ void load_state(DB2010MachineState *s)
+@@ -1068,6 +1144,21 @@ void load_state(DB2010MachineState *s)
          r->initial = g_memdup2(memory_region_get_ram_ptr(r->mr), r->size);
          r->initial_known = g_memdup2(r->known, r->size);
      }
@@ -779,7 +809,7 @@ index 053caee..739fd32 100644
      if (qdict_haskey(state, "registers")) {
          QList *registers = qobject_to(QList, qdict_get(state, "registers"));
          QListEntry *reg;
-@@ -1196,6 +1272,15 @@ void load_state(DB2010MachineState *s)
+@@ -1196,6 +1287,15 @@ void load_state(DB2010MachineState *s)
          s->startup->startup_status_initial = initial; s->has_startup_status = true;
          declare_mmio_page(s, 0xf905005c);
      }
@@ -2002,7 +2032,7 @@ index 54daa90..a0c747e 100644
                        a->now, a->write, &a->value);
  }
 diff --git a/hw/arm/db2010-internal.h b/hw/arm/db2010-internal.h
-index 909cf53..53699d6 100644
+index 909cf53..8aa6cee 100644
 --- a/hw/arm/db2010-internal.h
 +++ b/hw/arm/db2010-internal.h
 @@ -53,7 +53,7 @@ typedef struct DB2010Region {
@@ -2025,15 +2055,16 @@ index 909cf53..53699d6 100644
      uint8_t etx_request[82];
      uint64_t etx_calls;
      uint32_t etx_last_request;
-@@ -140,6 +144,7 @@ struct DB2010MachineState {
+@@ -140,6 +144,8 @@ struct DB2010MachineState {
      GPtrArray *execution_proofs;
      DB2010Tcm tcm[2];
      bool cold_zero_reset_record;
 +    uint32_t dtcm_reset_offset;
++    uint8_t dtcm_reset_record[28]; /* left by the previous run of the phone */
      bool checkpoint_loaded;
      char checkpoint_model_identity[65];
      char *state_file;
-@@ -237,6 +242,12 @@ void guard_registers(DB2010MachineState *s, uint32_t addr,
+@@ -237,6 +243,12 @@ void guard_registers(DB2010MachineState *s, uint32_t addr,
  void guard_memory(void *opaque, CPUARMState *env, uint32_t addr,
                            unsigned size, unsigned operation, uint32_t value);
  void db2010_runtime_observe(DB2010MachineState *s);
@@ -2046,7 +2077,7 @@ index 909cf53..53699d6 100644
  bool db2010_cpu_instruction_needed(void *opaque, uint32_t pc, uint32_t insn, bool thumb);
  void db2010_cpu_instruction(void *opaque, CPUARMState *env, unsigned size, uint32_t insn);
  void db2010_cpu_io(void *opaque, CPUARMState *env, uint32_t address,
-@@ -251,6 +262,7 @@ void select_timer_irq(DB2010MachineState *s, CPUARMState *env, bool candidate);
+@@ -251,6 +263,7 @@ void select_timer_irq(DB2010MachineState *s, CPUARMState *env, bool candidate);
  void timer_wfi(void *opaque, CPUARMState *env, unsigned size);
  void synthetic_hash_api(DB2010MachineState *s, CPUARMState *env, uint32_t pc,
                                 unsigned size, bool sha);
@@ -2054,6 +2085,14 @@ index 909cf53..53699d6 100644
  void synthetic_etx(DB2010MachineState *s, CPUARMState *env, uint32_t pc,
                            unsigned size);
  void guard_instruction(void *opaque, CPUARMState *env, uint32_t pc,
+@@ -267,6 +280,7 @@ void set_state(Object *obj, const char *value, Error **errp);
+ void collect_progress(CPUState *cpu, run_on_cpu_data data);
+ char *get_progress(Object *obj, Error **errp);
+ char *get_display(Object *obj, Error **errp);
++void set_usb_cable(Object *obj, const char *value, Error **errp);
+ char *get_snapshot(Object *obj, Error **errp);
+ char *get_summary(Object *obj, Error **errp);
+ char *get_snapshot_chunk(Object *obj, Error **errp);
 diff --git a/hw/arm/db2010-keypad.c b/hw/arm/db2010-keypad.c
 index 4a08e5e..fb30d13 100644
 --- a/hw/arm/db2010-keypad.c
@@ -2168,7 +2207,7 @@ index ae1a8f6..4c79aac 100644
      /* Preserve custom range/width fault priority and read fault addresses for
       * rejected window shapes. No successful native shape may bypass the map. */
 diff --git a/hw/arm/db2010-memory.c b/hw/arm/db2010-memory.c
-index 59d6beb..06b7311 100644
+index 59d6beb..a97f790 100644
 --- a/hw/arm/db2010-memory.c
 +++ b/hw/arm/db2010-memory.c
 @@ -65,6 +65,18 @@ const char *generate_section_table(DB2010MachineState *s, uint32_t *table,
@@ -2210,13 +2249,14 @@ index 59d6beb..06b7311 100644
              exit(EXIT_FAILURE);
          }
          r->mr = db2010_device_nor_region(s->devices[DBDEV_NOR]);
-@@ -173,8 +185,8 @@ void tcm_write(CPUARMState *env, const ARMCPRegInfo *ri, uint64_t value)
+@@ -173,8 +185,9 @@ void tcm_write(CPUARMState *env, const ARMCPRegInfo *ri, uint64_t value)
              }
              if (!tcm->bank && s->cold_zero_reset_record) {
                  /* Direct-MAIN cold input, not measured SRAM reset contents. */
 -                memset((uint8_t *)memory_region_get_ram_ptr(tcm->region->mr) + 0x604, 0, 28);
 -                memset(tcm->region->known + 0x604, 1, 28);
-+                memset((uint8_t *)memory_region_get_ram_ptr(tcm->region->mr) + s->dtcm_reset_offset, 0, 28);
++                memcpy((uint8_t *)memory_region_get_ram_ptr(tcm->region->mr) + s->dtcm_reset_offset,
++                       s->dtcm_reset_record, sizeof(s->dtcm_reset_record));
 +                memset(tcm->region->known + s->dtcm_reset_offset, 1, 28);
              }
          }
@@ -2826,7 +2866,7 @@ index 3e1e51f..3a93460 100644
  const char *db2010_nor_read(DB2010Nor *n, uint32_t address, unsigned size,
                             uint32_t *value, uint32_t *fault_address);
 diff --git a/hw/arm/db2010-observe.c b/hw/arm/db2010-observe.c
-index 92c6a4b..3856dd6 100644
+index 92c6a4b..5e181a9 100644
 --- a/hw/arm/db2010-observe.c
 +++ b/hw/arm/db2010-observe.c
 @@ -1,4 +1,5 @@
@@ -2892,7 +2932,7 @@ index 92c6a4b..3856dd6 100644
          qdict_put_int(slot, "detect_port", 4);
          qdict_put_int(slot, "detect_mask", 4);
          qdict_put_bool(slot, "direction_sensitive", true);
-@@ -254,6 +276,29 @@ typedef struct DB2010DisplayObservation {
+@@ -254,6 +276,48 @@ typedef struct DB2010DisplayObservation {
      QDict *panel;
  } DB2010DisplayObservation;
  
@@ -2919,10 +2959,29 @@ index 92c6a4b..3856dd6 100644
 +    }
 +    return panel->w810_partial && now - since < 200000 ? panel->shown : panel->pixels;
 +}
++/* What the firmware leaves in the memory for itself before a restart; empty while it runs. */
++static void put_restart(DB2010MachineState *s, QDict *panel)
++{
++    g_autoptr(GString) record = g_string_new(NULL);
++    for (unsigned i = 0; s->bank->restart && i < s->regions->len; i++) {
++        DB2010Region *r = g_ptr_array_index(s->regions, i);
++        if (r->base == 0x42000000 && s->cold_zero_reset_record) {
++            append_hex(record, (uint8_t *)memory_region_get_ram_ptr(r->mr) + s->dtcm_reset_offset, sizeof(s->dtcm_reset_record));
++        }
++    }
++    qdict_put_str(panel, "restart_record", record->str);
++}
++static void unplug_usb(CPUState *cpu, run_on_cpu_data data) { dbusb_unplug(data.host_ptr); }
++void set_usb_cable(Object *obj, const char *value, Error **errp)
++{
++    DB2010MachineState *s = DB2010_MACHINE(obj);
++    if (strcmp(value, "out")) { error_setg(errp, "the USB cable can only be pulled out"); return; }
++    if (s->cpu && s->bank->usb) { run_on_cpu(CPU(s->cpu), unplug_usb, RUN_ON_CPU_HOST_PTR(s->bank->usb)); }
++}
  static void collect_display(CPUState *cpu, run_on_cpu_data data)
  {
      DB2010DisplayObservation *observation = data.host_ptr;
-@@ -266,19 +311,28 @@ static void collect_display(CPUState *cpu, run_on_cpu_data data)
+@@ -266,19 +330,29 @@ static void collect_display(CPUState *cpu, run_on_cpu_data data)
      if (!frame && display->display_completed &&
          display->display_pixels->len == DBPANEL_PIXELS * 2) {
          single = g_string_sized_new(DBPANEL_PIXELS * 4);
@@ -2944,7 +3003,8 @@ index 92c6a4b..3856dd6 100644
 +    const DB2010PmicRuntime *power = &observation->machine->i2c->pmic->state;
 +    /* The last write of a shutdown removes the voltage set by the first one at start. */
 +    qdict_put_bool(panel, "power_off", power->last_known[0x41] && !power->last_value[0x41]);
-+    qdict_put_bool(panel, "file_transfer", observation->machine->bank->usb_transfer);
++    put_restart(observation->machine, panel);
++    qdict_put_int(panel, "usb_port", observation->machine->bank->usb ? dbusb_port(observation->machine->bank->usb) : -1);
 +    qdict_put_int(panel, "radio_khz", dbfr_listening_khz(observation->machine->i2c->fm));
      qdict_put_int(panel, "width", 176);
      qdict_put_int(panel, "height", 220);
@@ -2955,7 +3015,7 @@ index 92c6a4b..3856dd6 100644
      qdict_put_int(panel, "completed", frame ? qdict_get_int(frame, "completed") : single ? display->display_completed : 0);
      qdict_put_int(panel, "started", frame ? qdict_get_int(frame, "started") : single ? display->display_started : 0);
      qdict_put_str(panel, "pixels_hex", known == DBPANEL_PIXELS ? pixels : "");
-@@ -324,6 +378,11 @@ void set_flash_byte_export(Object *obj, const char *value, Error **errp)
+@@ -324,6 +398,11 @@ void set_flash_byte_export(Object *obj, const char *value, Error **errp)
          error_setg(errp, "db2010 flash export requires a stopped VM");
          return;
      }
@@ -3274,7 +3334,7 @@ index 59271de..42da600 100644
      bool capture_async_power;
      bool complete_power_init;
 diff --git a/hw/arm/db2010-qom-board.c b/hw/arm/db2010-qom-board.c
-index b15b594..4aecb62 100644
+index b15b594..a428958 100644
 --- a/hw/arm/db2010-qom-board.c
 +++ b/hw/arm/db2010-qom-board.c
 @@ -43,7 +43,7 @@ static DB2010DeviceId owner_device(DB2010MachineState *s, DB2010Owner *owner)
@@ -3282,7 +3342,7 @@ index b15b594..4aecb62 100644
      /* Registration is by contract handler, never a second address decoder. */
      static const struct { DB2010AccessFn access; DB2010DeviceId id; } bindings[] = {
 -        {dbkey_access, DBDEV_KEYPAD}, {dbsim_access, DBDEV_SIMIF},
-+        {dbms_access, DBDEV_BANK}, {dbkey_access, DBDEV_KEYPAD}, {dbsim_access, DBDEV_SIMIF},
++        {dbms_access, DBDEV_BANK}, {dbusb_access, DBDEV_BANK}, {dbkey_access, DBDEV_KEYPAD}, {dbsim_access, DBDEV_SIMIF},
          {dbsys_access, DBDEV_SYSCON},
          {db2010_bank_access, DBDEV_BANK}, {db2010_power_access, DBDEV_POWER},
          {db2010_startup_access, DBDEV_STARTUP}, {db2010_uart_access, DBDEV_UART},
@@ -3310,7 +3370,7 @@ index b15b594..4aecb62 100644
      s->simif->tx_irq = db2010_device_signal(s->devices[DBDEV_SIMIF], 1);
      s->rtc->irq = db2010_device_signal(s->devices[DBDEV_RTC], 0);
 diff --git a/hw/arm/db2010-register-bank.c b/hw/arm/db2010-register-bank.c
-index 447c5d3..fec3191 100644
+index 447c5d3..6749eff 100644
 --- a/hw/arm/db2010-register-bank.c
 +++ b/hw/arm/db2010-register-bank.c
 @@ -1,6 +1,9 @@
@@ -3354,7 +3414,7 @@ index 447c5d3..fec3191 100644
      if (s->timer != NULL) {
          dbtimer_observe(s->timer, a->address, r->value);
          dbtimer_update_irq(s->timer);
-@@ -105,13 +116,77 @@ const DB2010RegMap *dbreg_map(DB2010Register *r)
+@@ -105,13 +116,82 @@ const DB2010RegMap *dbreg_map(DB2010Register *r)
      return &r->map;
  }
  
@@ -3403,12 +3463,17 @@ index 447c5d3..fec3191 100644
 +    s->tuner_low = low;
 +    if (s->timer) { dbtimer_set_line(s->timer, DBIRQ_GPIO, tuner_status(s)); }
 +}
++void db2010_bank_usb_event(void *bank, DB2010UsbLine line)
++{
++    DB2010RegisterBank *s = bank;
++    if (s->timer) { dbtimer_set_line(s->timer, line == DBUSB_PACKET ? DBIRQ_USB_PACKET : DBIRQ_USB_GENERAL, true); }
++}
  const char *db2010_bank_access(void *opaque, DB2010Access *a)
  {
 +    DB2010RegisterBank *bank = opaque;
 +    if (a->address == 0xf9000008 && !a->write) { a->value = tuner_status(bank) ? TUNER_PIN : 0; return NULL; }
-+    /* Written only when the phone enters the file transfer mode. */
-+    if (a->address == 0xf9010014 && a->write && a->commit) { bank->usb_transfer = a->value & 1; }
++    /* Watchdog: the firmware writes here in an endless loop until the phone restarts. */
++    if (a->address == 0xf9010014 && a->write && a->commit) { bank->restart = a->value & 1; }
      DB2010Register *r = dbreg_find(opaque, a->address);
 -    if (!r) { return "device_register_access_unmodeled"; }
 +    if (getenv("W810_TRACE") && a->address >= 0xf9050000 && a->address <= 0xf90500ff) {
@@ -4207,10 +4272,10 @@ index f9bb57e..5a9f17a 100644
          due = due < 0 ? d->pdi.state.busy_until : MIN(due, d->pdi.state.busy_until);
      }
 diff --git a/hw/arm/db2010-timer.c b/hw/arm/db2010-timer.c
-index 671b49e..e1f4f53 100644
+index 671b49e..ddd756e 100644
 --- a/hw/arm/db2010-timer.c
 +++ b/hw/arm/db2010-timer.c
-@@ -87,15 +87,35 @@ static bool bluetooth_routed(const DB2010Timer *t)
+@@ -87,15 +87,41 @@ static bool bluetooth_routed(const DB2010Timer *t)
          t->state.masks_known[0] && t->state.masks_known[1] &&
          !(t->state.masks[0] & (1u << 28)) && !(t->state.masks[1] & (1u << 19));
  }
@@ -4228,6 +4293,12 @@ index 671b49e..e1f4f53 100644
 +        t->state.masks_known[0] && t->state.masks_known[2] &&
 +        !(t->state.masks[0] & (1u << 30)) && !(t->state.masks[2] & (1u << 5));
 +}
++/* W810 USB: OSE lines 62 and 63 = tertiary 2 and 3 / cascade30, edges. */
++static unsigned usb_routed(const DB2010Timer *t)
++{
++    return !t->state.selected && t->state.masks_known[0] && t->state.masks_known[2] && !(t->state.masks[0] & (1u << 30)) ?
++        t->state.usb_pending & ~t->state.masks[2] : 0;
++}
  static bool data_uart_routed(const DB2010Timer *t)
  {
      return t->config.data_uart_route && t->state.data_uart_pending && !t->state.selected &&
@@ -4243,11 +4314,11 @@ index 671b49e..e1f4f53 100644
  bool dbirq_any_routed(const DB2010Timer *t)
  {
 -    return dbirq_keypad_routed(t) || dbtimer_routed(t) || paired_timer_routed(t) || dbirq_i2c_routed(t) || dbirq_pdi_routed(t) || dbirq_dma_routed(t) || dbirq_dsp_routed(t) ||
-+    return edsp_routed(t) || mstick_routed(t) || gpio_routed(t) || dbirq_keypad_routed(t) || dbtimer_routed(t) || paired_timer_routed(t) || dbirq_i2c_routed(t) || dbirq_pdi_routed(t) || dbirq_dma_routed(t) || dbirq_dsp_routed(t) ||
++    return edsp_routed(t) || usb_routed(t) || mstick_routed(t) || gpio_routed(t) || dbirq_keypad_routed(t) || dbtimer_routed(t) || paired_timer_routed(t) || dbirq_i2c_routed(t) || dbirq_pdi_routed(t) || dbirq_dma_routed(t) || dbirq_dsp_routed(t) ||
          dbirq_rtc_routed(t) || sim_rx_routed(t) || sim_tx_routed(t) || bluetooth_routed(t) || data_uart_routed(t);
  }
  
-@@ -175,6 +195,22 @@ static const char *timer_action(void *opaque, const DB2010DecodedAccess *d, DB20
+@@ -175,6 +201,22 @@ static const char *timer_action(void *opaque, const DB2010DecodedAccess *d, DB20
          } else if (d->id == DBT_PAIRED_LOAD) {
              t->state.paired_load = *value;
              t->state.paired_load_known = true;
@@ -4270,11 +4341,12 @@ index 671b49e..e1f4f53 100644
          } else {
              return "timer_irq_register_write_unmodeled";
          }
-@@ -205,14 +241,17 @@ static const char *timer_action(void *opaque, const DB2010DecodedAccess *d, DB20
+@@ -205,14 +247,18 @@ static const char *timer_action(void *opaque, const DB2010DecodedAccess *d, DB20
              if (t->config.simif_route && t->state.sim_tx_pending && t->state.masks_known[1] && !(t->state.masks[1] & (1u<<6))) { *value |= 1u<<28; }
              if (t->config.data_uart_route && t->state.data_uart_pending && t->state.masks_known[1] && !(t->state.masks[1] & (1u << 16))) { *value |= 1u << 28; }
              if (t->config.bluetooth_route && t->state.bluetooth_pending && t->state.masks_known[1] && !(t->state.masks[1] & (1u << 19))) { *value |= 1u << 28; }
 +            if (t->state.mstick_pending && t->state.masks_known[2] && !(t->state.masks[2] & (1u << 16))) { *value |= 1u << 30; }
++            if (t->state.masks_known[2] && (t->state.usb_pending & ~t->state.masks[2])) { *value |= 1u << 30; }
 +            if (t->state.gpio_pending && t->state.masks_known[2] && !(t->state.masks[2] & (1u << 5))) { *value |= 1u << 30; }
              if (t->config.dsp_route && t->state.dsp_pending) { *value |= 1u << 9; }
 +            if (t->state.edsp_pending) { *value |= 1u << 25; }
@@ -4285,11 +4357,11 @@ index 671b49e..e1f4f53 100644
          case DBT_TERTIARY_PENDING:
              if (!t->config.i2c_route && !t->config.display_route && !t->config.keypad_route) { return "timer_irq_register_unmodeled"; }
 -            *value = (t->state.keypad_pending ? 1 : 0) | (t->state.i2c_pending ? (1u << 10) : 0) | (t->state.dma_pending ? (1u << 17) : 0); break;
-+            *value = (t->state.keypad_pending ? 1 : 0) | (t->state.mstick_pending ? (1u << 16) : 0) | (t->state.gpio_pending ? (1u << 5) : 0) | (t->state.i2c_pending ? (1u << 10) : 0) | (t->state.dma_pending ? (1u << 17) : 0); break;
++            *value = (t->state.keypad_pending ? 1 : 0) | t->state.usb_pending | (t->state.mstick_pending ? (1u << 16) : 0) | (t->state.gpio_pending ? (1u << 5) : 0) | (t->state.i2c_pending ? (1u << 10) : 0) | (t->state.dma_pending ? (1u << 17) : 0); break;
          case DBT_TERTIARY_SELECT:
              return dbtimer_dispatch(t, &(DB2010TimerEvent){.kind = DBIRQ_READ_SELECTION, .address = d->rule->offset, .value = value});
          default: return "timer_irq_register_unmodeled";
-@@ -237,10 +276,10 @@ const DB2010RegMap *dbtimer_map(void)
+@@ -237,10 +283,10 @@ const DB2010RegMap *dbtimer_map(void)
              .write = {.kind = DB_ACTION_REJECT, .widths = DB_WIDTH32, .fault = "timer_irq_register_write_unmodeled"}),
          DB_REG(0xfb020100, .id = DBT_PRIMARY_PENDING, .alignment = 4, .backing_width = 4,
              .read = {.kind = DB_ACTION_CALLBACK, .widths = DB_WIDTH32, .callback = timer_action},
@@ -4302,7 +4374,7 @@ index 671b49e..e1f4f53 100644
          DB_REG(0xfb020110, .id = DBT_PRIMARY_SELECT, .alignment = 4, .backing_width = 4,
              .read = {.kind = DB_ACTION_CALLBACK, .widths = DB_WIDTH32, .callback = timer_action},
              .write = {.kind = DB_ACTION_REJECT, .widths = DB_WIDTH32, .fault = "timer_irq_register_write_unmodeled"}),
-@@ -249,7 +288,7 @@ const DB2010RegMap *dbtimer_map(void)
+@@ -249,7 +295,7 @@ const DB2010RegMap *dbtimer_map(void)
              .write = {.kind = DB_ACTION_REJECT, .widths = DB_WIDTH32, .fault = "timer_irq_register_write_unmodeled"}),
          DB_REG(0xfb020300, .id = DBT_TERTIARY_PENDING, .alignment = 4, .backing_width = 4,
              .read = {.kind = DB_ACTION_CALLBACK, .widths = DB_WIDTH32, .callback = timer_action},
@@ -4311,7 +4383,7 @@ index 671b49e..e1f4f53 100644
          DB_REG(0xfb020310, .id = DBT_TERTIARY_SELECT, .alignment = 4, .backing_width = 4,
              .read = {.kind = DB_ACTION_CALLBACK, .widths = DB_WIDTH32, .callback = timer_action},
              .write = {.kind = DB_ACTION_REJECT, .widths = DB_WIDTH32, .fault = "timer_irq_register_write_unmodeled"}),
-@@ -286,21 +325,24 @@ static const char *dbtimer_ack_selected(DB2010Timer *t, const DB2010TimerEvent *
+@@ -286,21 +332,25 @@ static const char *dbtimer_ack_selected(DB2010Timer *t, const DB2010TimerEvent *
      if (value != 1) {
          return "irq_ack_value_unmodeled";
      }
@@ -4319,10 +4391,10 @@ index 671b49e..e1f4f53 100644
 +    if ((t->state.dsp_selected || t->state.edsp_selected || t->state.sim_rx_selected) && address != 0xfb020118) { return "irq_ack_wrong_bank"; }
      if (address != 0xfb020118) {
 -        if (address != ((t->state.i2c_selected || t->state.dma_selected || t->state.keypad_selected) ? 0xfb020318 : 0xfb020218)) { return "irq_ack_wrong_bank"; }
-+        if (address != ((t->state.i2c_selected || t->state.dma_selected || t->state.keypad_selected || t->state.mstick_selected || t->state.gpio_selected) ? 0xfb020318 : 0xfb020218)) { return "irq_ack_wrong_bank"; }
++        if (address != ((t->state.i2c_selected || t->state.dma_selected || t->state.keypad_selected || t->state.mstick_selected || t->state.usb_selected || t->state.gpio_selected) ? 0xfb020318 : 0xfb020218)) { return "irq_ack_wrong_bank"; }
          if (t->state.paired_selected) { t->state.paired_pending = false; }
 -        else if (!t->state.keypad_selected && !t->state.i2c_selected && !t->state.pdi_selected && !t->state.dma_selected && !t->state.rtc_selected && !t->state.sim_tx_selected && !t->state.bluetooth_selected && !t->state.data_uart_selected) { t->state.pending = false; }
-+        else if (!t->state.keypad_selected && !t->state.i2c_selected && !t->state.pdi_selected && !t->state.dma_selected && !t->state.rtc_selected && !t->state.sim_tx_selected && !t->state.bluetooth_selected && !t->state.mstick_selected && !t->state.gpio_selected && !t->state.data_uart_selected) { t->state.pending = false; }
++        else if (!t->state.keypad_selected && !t->state.i2c_selected && !t->state.pdi_selected && !t->state.dma_selected && !t->state.rtc_selected && !t->state.sim_tx_selected && !t->state.bluetooth_selected && !t->state.mstick_selected && !t->state.usb_selected && !t->state.gpio_selected && !t->state.data_uart_selected) { t->state.pending = false; }
          t->state.secondary_acked = DBIRQ_SECONDARY_ACKED;
      } else {
 -        if (!t->state.secondary_acked && !t->state.dsp_selected && !t->state.sim_rx_selected) {
@@ -4337,38 +4409,44 @@ index 671b49e..e1f4f53 100644
          t->state.bluetooth_selected = false;
 +        t->state.mstick_selected = false;
 +        t->state.gpio_selected = false;
++        t->state.usb_selected = 0;
          t->state.data_uart_selected = false;
          t->state.paired_selected = false;
          t->state.i2c_selected = t->state.pdi_selected = t->state.dma_selected = t->state.dsp_selected = false;
-@@ -317,7 +359,8 @@ static const char *dbtimer_select_source(DB2010Timer *t)
+@@ -317,7 +367,9 @@ static const char *dbtimer_select_source(DB2010Timer *t)
      bool keypad = dbirq_keypad_routed(t);
      bool rtc = dbirq_rtc_routed(t);
      bool sim_rx=sim_rx_routed(t), sim_tx=sim_tx_routed(t), bt=bluetooth_routed(t), serial=data_uart_routed(t);
 -    if (!timer && !i2c && !pdi && !dma && !dsp && !keypad && !rtc && !sim_rx && !sim_tx && !bt && !serial) {
 +    bool edsp = edsp_routed(t), stick = mstick_routed(t), gpio = gpio_routed(t);
-+    if (!gpio && !stick && !edsp && !timer && !i2c && !pdi && !dma && !dsp && !keypad && !rtc && !sim_rx && !sim_tx && !bt && !serial) {
++    unsigned usb = usb_routed(t);
++    if (!usb && !gpio && !stick && !edsp && !timer && !i2c && !pdi && !dma && !dsp && !keypad && !rtc && !sim_rx && !sim_tx && !bt && !serial) {
          return "irq_entry_without_routed_source";
      }
      if (!t->config.unlimited_irqs && t->state.irqs >= t->config.max_irqs) {
-@@ -337,6 +380,11 @@ static const char *dbtimer_select_source(DB2010Timer *t)
+@@ -337,6 +389,15 @@ static const char *dbtimer_select_source(DB2010Timer *t)
      t->state.sim_tx_selected=!other && !sim_rx && sim_tx;
      t->state.bluetooth_selected = !other && !sim_rx && !sim_tx && bt;
      t->state.data_uart_selected = !other && !sim_rx && !sim_tx && !bt && serial;
 +    t->state.edsp_selected = edsp && !other && !sim_rx && !sim_tx && !bt && !serial;
 +    t->state.mstick_selected = stick && !edsp && !other && !sim_rx && !sim_tx && !bt && !serial;
 +    t->state.gpio_selected = gpio && !stick && !edsp && !other && !sim_rx && !sim_tx && !bt && !serial;
++    if (usb && !gpio && !stick && !edsp && !other && !sim_rx && !sim_tx && !bt && !serial) {
++        t->state.usb_selected = usb & -usb;
++        t->state.usb_pending &= ~t->state.usb_selected;
++    }
 +    if (t->state.mstick_selected) { t->state.mstick_irqs++; }
 +    if (t->state.edsp_selected) { t->state.edsp_pending = false; }
      if (t->state.data_uart_selected) { t->state.data_uart_irqs++; }
      if (t->state.bluetooth_selected) { t->state.bluetooth_irqs++; }
      if (t->state.sim_rx_selected) { t->state.sim_rx_irqs++; }
-@@ -359,13 +407,18 @@ static const char *dbtimer_select_source(DB2010Timer *t)
+@@ -359,13 +420,18 @@ static const char *dbtimer_select_source(DB2010Timer *t)
  }
  static const char *dbtimer_read_selected(DB2010Timer *t, const DB2010TimerEvent *e)
  {
-+    if (t->state.selected && (t->state.mstick_selected || t->state.gpio_selected)) {
++    if (t->state.selected && (t->state.mstick_selected || t->state.gpio_selected || t->state.usb_selected)) {
 +        if (e->address == 0xfb020210) { return "irq_selection_wrong_bank"; }
-+        *e->value = e->address == 0xfb020110 ? 30 : t->state.gpio_selected ? 5 : 16;
++        *e->value = e->address == 0xfb020110 ? 30 : t->state.gpio_selected ? 5 : t->state.usb_selected ? ctz32(t->state.usb_selected) : 16;
 +        return NULL;
 +    }
      if (e->address == 0xfb020310) {
@@ -4383,17 +4461,19 @@ index 671b49e..e1f4f53 100644
              ((t->state.i2c_selected || t->state.dma_selected || t->state.keypad_selected) ? 30 : 28) : (t->state.rtc_selected ? 15 : t->state.pdi_selected ? 13 : t->state.paired_selected ? 26 : 25);
      }
      return NULL;
-@@ -383,6 +436,9 @@ static const char *dbtimer_dispatch(DB2010Timer *t, const DB2010TimerEvent *e)
+@@ -383,6 +449,11 @@ static const char *dbtimer_dispatch(DB2010Timer *t, const DB2010TimerEvent *e)
      case DBIRQ_READ_SELECTION: return dbtimer_read_selected(t, e);
      case DBIRQ_SOURCE:
          switch (e->line) {
 +        case DBIRQ_EDSP: t->state.edsp_pending=e->level; break;
 +        case DBIRQ_MSTICK: t->state.mstick_pending = e->level; break;
 +        case DBIRQ_GPIO: t->state.gpio_pending = e->level; break;
++        case DBIRQ_USB_GENERAL: t->state.usb_pending |= 1u << 2; break;
++        case DBIRQ_USB_PACKET: t->state.usb_pending |= 1u << 3; break;
          case DBIRQ_DATA_UART: t->state.data_uart_pending=e->level; break;
          case DBIRQ_BLUETOOTH: t->state.bluetooth_pending=e->level; break;
          case DBIRQ_SIM_RX: t->state.sim_rx_pending=e->level; break;
-@@ -529,6 +585,9 @@ void dbtimer_input(void *opaque, bool level)
+@@ -529,6 +600,9 @@ void dbtimer_input(void *opaque, bool level)
  const bool *dbtimer_input_latch(const DB2010Timer *timer, DB2010IrqLine line)
  {
      switch (line) {
@@ -4404,7 +4484,7 @@ index 671b49e..e1f4f53 100644
      case DBIRQ_BLUETOOTH: return &timer->state.bluetooth_pending;
      case DBIRQ_SIM_RX: return &timer->state.sim_rx_pending;
 diff --git a/hw/arm/db2010-timer.h b/hw/arm/db2010-timer.h
-index e0ead0f..5fc2cf8 100644
+index e0ead0f..aa33eae 100644
 --- a/hw/arm/db2010-timer.h
 +++ b/hw/arm/db2010-timer.h
 @@ -19,6 +19,7 @@ typedef struct DB2010TimerConfig {
@@ -4423,22 +4503,23 @@ index e0ead0f..5fc2cf8 100644
      uint64_t dsp_irqs;
      bool rtc_pending, rtc_selected, rtc_input_level;
      uint64_t rtc_irqs;
-@@ -57,6 +59,9 @@ typedef struct DB2010TimerRuntime {
+@@ -57,6 +59,10 @@ typedef struct DB2010TimerRuntime {
      uint64_t sim_rx_irqs, sim_tx_irqs;
      bool bluetooth_pending, bluetooth_selected;
      uint64_t bluetooth_irqs;
 +    bool mstick_pending, mstick_selected;
 +    bool gpio_pending, gpio_selected;
++    unsigned usb_pending, usb_selected; /* tertiary lines 2 and 3, as bits */
 +    uint64_t mstick_irqs;
      uint64_t last_cycles;
      uint64_t idle_cycles;
      uint64_t irqs;
-@@ -109,7 +114,7 @@ typedef struct QDict QDict;
+@@ -109,7 +115,7 @@ typedef struct QDict QDict;
  typedef struct QList QList;
  void dbtimer_export(DB2010Timer *model, QDict *snapshot, QList * irq_events);
  typedef enum DB2010IrqLine {
 -    DBIRQ_I2C, DBIRQ_PDI, DBIRQ_DMA, DBIRQ_DSP, DBIRQ_KEYPAD, DBIRQ_RTC, DBIRQ_SIM_RX, DBIRQ_SIM_TX, DBIRQ_BLUETOOTH, DBIRQ_DATA_UART,
-+    DBIRQ_I2C, DBIRQ_PDI, DBIRQ_DMA, DBIRQ_DSP, DBIRQ_KEYPAD, DBIRQ_RTC, DBIRQ_SIM_RX, DBIRQ_SIM_TX, DBIRQ_BLUETOOTH, DBIRQ_DATA_UART, DBIRQ_EDSP, DBIRQ_MSTICK, DBIRQ_GPIO,
++    DBIRQ_I2C, DBIRQ_PDI, DBIRQ_DMA, DBIRQ_DSP, DBIRQ_KEYPAD, DBIRQ_RTC, DBIRQ_SIM_RX, DBIRQ_SIM_TX, DBIRQ_BLUETOOTH, DBIRQ_DATA_UART, DBIRQ_EDSP, DBIRQ_MSTICK, DBIRQ_GPIO, DBIRQ_USB_GENERAL, DBIRQ_USB_PACKET,
  } DB2010IrqLine;
  typedef struct DB2010IrqInput {
      DB2010Timer *timer;
@@ -4455,8 +4536,485 @@ index b60c487..8fc4955 100644
      if (s->has_dsp_peer && submit) {
          fault = dsp_peer_submit_fault(s);
          if (fault) { return fault; }
+diff --git a/hw/arm/db2010-usb.c b/hw/arm/db2010-usb.c
+new file mode 100644
+index 0000000..1343f6c
+--- /dev/null
++++ b/hw/arm/db2010-usb.c
+@@ -0,0 +1,449 @@
++/* USB device controller of the DB2010 and a cable to the USB port of Linux.
++ *
++ * The register layout is the one of the TI OMAP1 device controller ("W2FC"):
++ * public in the OMAP5912 manual and in drivers/usb/gadget/udc/omap_udc.h of
++ * Linux. The other end of the cable is the virtual host controller of Linux
++ * (vhci-hcd): it sends the requests of its drivers over a socket in the USB/IP
++ * format, and the model turns them into packets for the firmware.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later */
++#include "qemu/osdep.h"
++#include "qemu/bswap.h"
++#include "qemu/error-report.h"
++#include "qemu/main-loop.h"
++#include "qemu/sockets.h"
++#include "qemu/timer.h"
++#include "db2010-usb.h"
++
++enum {
++    EP_NUM = 0x04, DATA = 0x08, CTRL = 0x0c, STAT_FLG = 0x10, RXFSTAT = 0x14, SYSCON1 = 0x18, SYSCON2 = 0x1c,
++    DEVSTAT = 0x20, SOF = 0x24, IRQ_EN = 0x28, IRQ_SRC = 0x30, EPN_STAT = 0x34, EP_CONFIG = 0x80, SPAN = 0x100,
++};
++enum { NUM_IN = 0x10, NUM_SELECT = 0x20, NUM_SETUP = 0x40 };
++enum { CTRL_RESET = 1, CTRL_CLEAR = 2, CTRL_FIFO_EN = 4, CTRL_SET_HALT = 0x40, CTRL_CLEAR_HALT = 0x80 };
++enum { STAT_FULL = 1, STAT_EMPTY = 2, STAT_FIFO_EN = 4, STAT_ACK = 8, STAT_HALTED = 0x40 };
++enum { SYS1_PULLUP = 1 };
++enum { SYS2_CLEAR_CONFIG = 4, SYS2_CONFIGURED = 8, SYS2_STALL = 0x20 };
++enum { DEV_ATTACHED = 1, DEV_DEFAULT = 2, DEV_ADDRESSED = 4, DEV_CONFIGURED = 8, DEV_RESET = 0x20 };
++enum { IRQ_EP0_TX = 1, IRQ_EP0_RX = 2, IRQ_SETUP = 4, IRQ_DEVICE = 8, IRQ_TX = 0x10, IRQ_RX = 0x20 };
++enum { CMD_SUBMIT = 1, CMD_UNLINK = 2, RET_SUBMIT = 3, RET_UNLINK = 4 };
++enum { HEADER = 48, SHORT_NOT_OK = 1, PACKET_NS = 100000, MAX_PACKET = 1024, MAX_URB = 1 << 20 };
++
++typedef struct Endpoint {
++    uint8_t data[MAX_PACKET];
++    unsigned length, at;
++    bool ready;   /* OUT: waits for a packet; IN: holds one for the host */
++    bool halted, raised;
++    unsigned flags;
++} Endpoint;
++typedef enum Stage { STAGE_SETUP, STAGE_IN, STAGE_OUT, STAGE_STATUS_IN, STAGE_STATUS_OUT } Stage;
++typedef struct Request { /* one URB of the host */
++    uint32_t sequence, flags, length, done;
++    unsigned ep;
++    bool in;
++    uint8_t setup[8];
++    Stage stage;
++    uint8_t *data;
++} Request;
++
++struct DB2010Usb {
++    void (*notify)(void *opaque, DB2010UsbLine line);
++    void *opaque;
++    uint16_t ep_num, syscon1, syscon2, devstat, irq_enable, irq_source, config[(SPAN - EP_CONFIG) / 4];
++    uint8_t setup[8];
++    unsigned setup_at;
++    bool stall_command, unplugged, trace;
++    Endpoint ep[2][16]; /* [1] — to the host */
++    QEMUTimer *timer;
++    unsigned connecting; /* steps of the bus reset already made */
++    int fd, port;
++    GByteArray *input;
++    GQueue requests;
++};
++
++static void interrupt(DB2010Usb *u, unsigned bit)
++{
++    u->irq_source |= bit;
++    if (u->irq_enable & bit || (bit <= IRQ_SETUP && (u->irq_enable & 1))) {
++        u->notify(u->opaque, bit & (IRQ_TX | IRQ_RX) ? DBUSB_PACKET : DBUSB_GENERAL);
++    }
++}
++static void device_state(DB2010Usb *u, unsigned state)
++{
++    if (state != u->devstat) { u->devstat = state; interrupt(u, IRQ_DEVICE); }
++}
++static void packet_event(DB2010Usb *u, unsigned number, bool in)
++{
++    Endpoint *e = &u->ep[in][number];
++    e->flags |= STAT_ACK;
++    if (!number) { interrupt(u, in ? IRQ_EP0_TX : IRQ_EP0_RX); return; }
++    e->raised = true;
++    interrupt(u, in ? IRQ_TX : IRQ_RX);
++}
++static unsigned packet_size(const DB2010Usb *u, unsigned number, bool in)
++{
++    return 8u << (u->config[number + (in && number ? 16 : 0)] >> 12 & 3);
++}
++static unsigned raised_endpoint(const DB2010Usb *u, bool in)
++{
++    for (unsigned i = 1; i < 16; i++) { if (u->ep[in][i].raised) { return i; } }
++    return 0;
++}
++
++/* ---- the USB/IP socket ---- */
++static void request_free(Request *r) { g_free(r->data); g_free(r); }
++static void close_cable(DB2010Usb *u)
++{
++    if (u->fd < 0) { return; }
++    qemu_set_fd_handler(u->fd, NULL, NULL, NULL);
++    close(u->fd);
++    u->fd = -1;
++    g_queue_clear_full(&u->requests, (GDestroyNotify)request_free);
++    g_byte_array_set_size(u->input, 0);
++}
++static void answer(DB2010Usb *u, uint32_t command, uint32_t sequence, int32_t status, const uint8_t *data, uint32_t length, uint32_t actual)
++{
++    uint8_t header[HEADER] = {0};
++    stl_be_p(header, command);
++    stl_be_p(header + 4, sequence);
++    stl_be_p(header + 20, status);
++    stl_be_p(header + 24, actual);
++    if (qemu_write_full(u->fd, header, HEADER) != HEADER || (length && qemu_write_full(u->fd, data, length) != length)) {
++        close_cable(u);
++    }
++}
++static void finish(DB2010Usb *u, Request *r, int status)
++{
++    if (!status && r->in && r->done < r->length && (r->flags & SHORT_NOT_OK)) { status = -EREMOTEIO; }
++    g_queue_remove(&u->requests, r);
++    answer(u, RET_SUBMIT, r->sequence, status, r->data, r->in ? r->done : 0, r->done);
++    request_free(r);
++}
++static void unlink_request(DB2010Usb *u, uint32_t sequence, uint32_t victim)
++{
++    for (GList *l = u->requests.head; l; l = l->next) {
++        Request *r = l->data;
++        if (r->sequence == victim) {
++            g_queue_delete_link(&u->requests, l);
++            request_free(r);
++            answer(u, RET_UNLINK, sequence, -ECONNRESET, NULL, 0, 0);
++            return;
++        }
++    }
++    answer(u, RET_UNLINK, sequence, 0, NULL, 0, 0);
++}
++static void kick(DB2010Usb *u, int64_t ns)
++{
++    if (!timer_pending(u->timer)) { timer_mod_ns(u->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + ns); }
++}
++static void socket_input(void *opaque)
++{
++    DB2010Usb *u = opaque;
++    uint8_t chunk[65536];
++    ssize_t n = recv(u->fd, chunk, sizeof(chunk), MSG_DONTWAIT);
++    if (n < 0 && (errno == EAGAIN || errno == EINTR)) { return; }
++    if (n <= 0) { close_cable(u); return; }
++    g_byte_array_append(u->input, chunk, n);
++    while (u->fd >= 0 && u->input->len >= HEADER) {
++        const uint8_t *h = u->input->data;
++        uint32_t command = ldl_be_p(h), sequence = ldl_be_p(h + 4), length = ldl_be_p(h + 24);
++        bool in = ldl_be_p(h + 12) != 0;
++        if (command == CMD_UNLINK) {
++            uint32_t victim = ldl_be_p(h + 20);
++            g_byte_array_remove_range(u->input, 0, HEADER);
++            unlink_request(u, sequence, victim);
++            continue;
++        }
++        if (command != CMD_SUBMIT || length > MAX_URB) { close_cable(u); return; }
++        uint32_t size = HEADER + (in ? 0 : length);
++        if (u->input->len < size) { break; }
++        Request *r = g_new0(Request, 1);
++        r->sequence = sequence; r->in = in; r->length = length;
++        r->ep = ldl_be_p(h + 16) & 15;
++        r->flags = ldl_be_p(h + 20);
++        memcpy(r->setup, h + 40, 8);
++        r->data = g_malloc0(length + 1);
++        if (!in) { memcpy(r->data, h + HEADER, length); }
++        g_byte_array_remove_range(u->input, 0, size);
++        g_queue_push_tail(&u->requests, r);
++    }
++    kick(u, 1000);
++}
++
++/* A free port of the virtual host controller; it takes the socket over. */
++#define VHCI "/sys/devices/platform/vhci_hcd.0/"
++static bool vhci_command(const char *file, const char *text)
++{
++    int fd = open(file, O_WRONLY);
++    bool done = fd >= 0 && write(fd, text, strlen(text)) == (ssize_t)strlen(text);
++    if (fd >= 0) { close(fd); }
++    return done;
++}
++static bool plug(DB2010Usb *u)
++{
++    g_autofree char *status = NULL, *text = NULL;
++    int pair[2];
++    if (!g_file_get_contents(VHCI "status", &status, NULL, NULL)) {
++        warn_report("db2010 USB: no virtual USB port, run \"modprobe vhci-hcd\""); return false;
++    }
++    u->port = -1;
++    for (char *line = strchr(status, '\n'); line && u->port < 0; line = strchr(line + 1, '\n')) {
++        int port, state;
++        if (sscanf(line + 1, "hs %d %d", &port, &state) == 2 && state == 4) { u->port = port; }
++    }
++    if (u->port < 0 || socketpair(AF_UNIX, SOCK_STREAM, 0, pair)) { warn_report("db2010 USB: no free virtual USB port"); return false; }
++    text = g_strdup_printf("%d %d %d %d", u->port, pair[1], (1 << 16) | (u->port + 1), 2 /* full speed */);
++    bool done = vhci_command(VHCI "attach", text);
++    close(pair[1]);
++    if (!done) { warn_report("db2010 USB: the virtual USB port refused the phone: %s", strerror(errno)); close(pair[0]); return false; }
++    u->fd = pair[0];
++    qemu_set_fd_handler(u->fd, socket_input, NULL, u);
++    info_report("db2010 USB: plugged into port %d", u->port);
++    return true;
++}
++
++/* ---- packets ---- */
++static unsigned take(DB2010Usb *u, Request *r) /* the phone's packet; its size */
++{
++    Endpoint *e = &u->ep[1][r->ep];
++    unsigned size = MIN(e->length, r->length - r->done), sent = e->length;
++    memcpy(r->data + r->done, e->data, size);
++    r->done += size;
++    e->length = e->at = 0;
++    e->ready = false;
++    packet_event(u, r->ep, true);
++    return sent;
++}
++static void give(DB2010Usb *u, Request *r, bool empty)
++{
++    Endpoint *e = &u->ep[0][r->ep];
++    e->length = empty ? 0 : MIN(r->length - r->done, packet_size(u, r->ep, false));
++    memcpy(e->data, r->data + r->done, e->length);
++    r->done += e->length;
++    e->at = 0;
++    e->ready = false;
++    packet_event(u, r->ep, false);
++}
++/* The controller itself serves only the address; the firmware needs to see the
++ * rest, CLEAR_FEATURE above all: it sends the status of a disk command after it. */
++static bool autodecode(DB2010Usb *u, Request *r)
++{
++    if (r->setup[0] & 0x60 || r->setup[1] != 5) { return false; }
++    device_state(u, u->devstat | DEV_ADDRESSED);
++    finish(u, r, 0);
++    return true;
++}
++static bool control_step(DB2010Usb *u, Request *r)
++{
++    Endpoint *in = &u->ep[1][0], *out = &u->ep[0][0];
++    if (r->stage == STAGE_SETUP) {
++        if (u->irq_source & IRQ_SETUP) { return false; }
++        if (autodecode(u, r)) { return true; }
++        memcpy(u->setup, r->setup, 8);
++        u->setup_at = 0;
++        u->stall_command = in->halted = out->halted = false;
++        in->ready = out->ready = false;
++        in->length = in->at = out->length = out->at = 0;
++        r->stage = !r->length ? STAGE_STATUS_IN : r->in ? STAGE_IN : STAGE_OUT;
++        interrupt(u, IRQ_SETUP);
++        return true;
++    }
++    if (u->irq_source & IRQ_SETUP) { return false; } /* not read yet */
++    if (u->stall_command || in->halted || out->halted) { finish(u, r, -EPIPE); return true; }
++    switch (r->stage) {
++    case STAGE_IN:
++        if (!in->ready) { return false; }
++        if (take(u, r) < packet_size(u, 0, true) || r->done == r->length) { r->stage = STAGE_STATUS_OUT; }
++        return true;
++    case STAGE_OUT:
++        if (!out->ready) { return false; }
++        give(u, r, false);
++        if (r->done == r->length) { r->stage = STAGE_STATUS_IN; }
++        return true;
++    case STAGE_STATUS_IN:
++        if (!in->ready) { return false; }
++        in->ready = false;
++        in->length = in->at = 0;
++        packet_event(u, 0, true);
++        finish(u, r, 0);
++        return true;
++    default:
++        if (!out->ready) { return false; }
++        give(u, r, true);
++        finish(u, r, 0);
++        return true;
++    }
++}
++static bool bulk_step(DB2010Usb *u, Request *r)
++{
++    Endpoint *e = &u->ep[r->in][r->ep];
++    if (e->halted) { finish(u, r, -EPIPE); return true; }
++    if (!e->ready || e->raised) { return false; }
++    if (r->in) {
++        if (take(u, r) < packet_size(u, r->ep, true) || r->done == r->length) { finish(u, r, 0); }
++    } else {
++        give(u, r, false);
++        if (r->done == r->length) { finish(u, r, 0); }
++    }
++    return true;
++}
++static void bus_step(void *opaque)
++{
++    DB2010Usb *u = opaque;
++    if (u->unplugged || !(u->syscon1 & SYS1_PULLUP)) { return; }
++    if (u->connecting < 4) { /* what the phone sees when a computer finds it */
++        static const uint16_t states[] = {DEV_ATTACHED | DEV_RESET, DEV_ATTACHED | DEV_DEFAULT,
++                                          DEV_ATTACHED | DEV_DEFAULT | DEV_ADDRESSED};
++        if (u->irq_source & IRQ_DEVICE) { kick(u, 1000000); return; }
++        if (u->connecting < 3) { device_state(u, states[u->connecting]); }
++        else if (!plug(u)) { u->connecting = 5; return; }
++        u->connecting++;
++        /* A computer takes its time; the firmware is still starting the card driver. */
++        kick(u, u->connecting == 3 ? 1500000000 : 10000000);
++        return;
++    }
++    bool moved = false;
++    uint32_t busy = 0; /* only the oldest request of an endpoint moves */
++    for (GList *l = u->requests.head, *next; l && u->fd >= 0; l = next) {
++        Request *r = l->data;
++        uint32_t bit = 1u << (r->ep + (r->in && r->ep ? 16 : 0));
++        next = l->next;
++        if (busy & bit) { continue; }
++        busy |= bit;
++        moved |= r->ep ? bulk_step(u, r) : control_step(u, r);
++    }
++    if (moved) { kick(u, PACKET_NS); }
++}
++void dbusb_unplug(DB2010Usb *u)
++{
++    if (u->unplugged) { return; }
++    u->unplugged = true;
++    if (u->fd >= 0) {
++        g_autofree char *port = g_strdup_printf("%d", u->port);
++        vhci_command(VHCI "detach", port);
++        close_cable(u);
++    }
++    device_state(u, 0);
++}
++int dbusb_port(const DB2010Usb *u) { return u->fd >= 0 && u->devstat & DEV_CONFIGURED ? u->port : -1; }
++
++/* ---- registers ---- */
++static uint32_t read_data(DB2010Usb *u, unsigned size, bool commit)
++{
++    uint8_t *data = u->setup;
++    unsigned *at = &u->setup_at, length = 8;
++    if (!(u->ep_num & NUM_SETUP)) {
++        Endpoint *e = &u->ep[0][u->ep_num & 15];
++        data = e->data; at = &e->at; length = e->length;
++    }
++    uint32_t value = 0;
++    size = MIN(size, 2);
++    for (unsigned i = 0; i < size; i++) { if (*at + i < length) { value |= data[*at + i] << 8 * i; } }
++    if (commit) { *at = MIN(*at + size, length); }
++    return value;
++}
++static unsigned endpoint_status(const DB2010Usb *u)
++{
++    bool in = u->ep_num & NUM_IN;
++    const Endpoint *e = &u->ep[in][u->ep_num & 15];
++    unsigned left = e->length - e->at;
++    return e->flags | (e->ready ? STAT_FIFO_EN : 0) | (e->halted ? STAT_HALTED : 0) | (left ? 0 : STAT_EMPTY) |
++        (left >= packet_size(u, u->ep_num & 15, in) ? STAT_FULL : 0);
++}
++static uint32_t read_register(DB2010Usb *u, unsigned offset, unsigned size, bool commit)
++{
++    switch (offset) {
++    case EP_NUM: return u->ep_num;
++    case DATA: return read_data(u, size, commit);
++    case STAT_FLG: return endpoint_status(u);
++    case RXFSTAT: { const Endpoint *e = &u->ep[0][u->ep_num & 15]; return e->length - e->at; }
++    case SYSCON1: return u->syscon1;
++    case SYSCON2: return u->syscon2;
++    case DEVSTAT: return u->devstat;
++    case SOF: return 0x800 | (qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) & 0x7ff);
++    case IRQ_EN: return u->irq_enable;
++    case IRQ_SRC:
++        /* The handler looks for more work before it leaves: the next packet goes at once.
++         * Otherwise the phone sleeps after each 64 bytes, and waking it takes far longer. */
++        if (commit && !u->irq_source && !(u->ep_num & NUM_SELECT) && u->connecting == 4) { bus_step(u); }
++        return u->irq_source;
++    case EPN_STAT: return raised_endpoint(u, false) << 8 | raised_endpoint(u, true);
++    default: return offset >= EP_CONFIG ? u->config[(offset - EP_CONFIG) / 4] : 0;
++    }
++}
++static void write_control(DB2010Usb *u, unsigned value)
++{
++    bool in = u->ep_num & NUM_IN;
++    Endpoint *e = &u->ep[in][u->ep_num & 15];
++    if (value & CTRL_RESET) { e->halted = false; e->flags = 0; }
++    if (value & (CTRL_RESET | CTRL_CLEAR)) { e->length = e->at = 0; e->ready = false; }
++    if (value & CTRL_SET_HALT) { e->halted = true; }
++    if (value & CTRL_CLEAR_HALT) { e->halted = false; }
++    if (value & CTRL_FIFO_EN) {
++        if (!in) { e->length = e->at = 0; }
++        e->ready = true;
++    }
++}
++static void acknowledge(DB2010Usb *u, unsigned bits)
++{
++    u->irq_source &= ~(bits & ~IRQ_SETUP); /* the setup packet is acknowledged by reading it */
++    for (unsigned in = 0; in < 2; in++) {
++        unsigned bit = in ? IRQ_TX : IRQ_RX;
++        if (!(bits & bit)) { continue; }
++        u->ep[in][raised_endpoint(u, in)].raised = false;
++        if (raised_endpoint(u, in)) { interrupt(u, bit); }
++    }
++}
++static void write_register(DB2010Usb *u, unsigned offset, uint32_t value, unsigned size)
++{
++    switch (offset) {
++    case EP_NUM:
++        if (u->ep_num & NUM_SELECT && !(value & NUM_SELECT)) { u->ep[!!(u->ep_num & NUM_IN)][u->ep_num & 15].flags = 0; }
++        if (value & NUM_SETUP) { u->irq_source &= ~IRQ_SETUP; u->setup_at = 0; }
++        u->ep_num = value & 0x7f;
++        if (!(value & NUM_SETUP)) { return; }
++        break;
++    case DATA: {
++        Endpoint *e = &u->ep[1][u->ep_num & 15];
++        for (unsigned i = 0; i < MIN(size, 2) && e->length < MAX_PACKET; i++) { e->data[e->length++] = value >> 8 * i; }
++        return;
++    }
++    case CTRL: write_control(u, value); break;
++    case SYSCON1: u->syscon1 = value; break;
++    case SYSCON2:
++        u->syscon2 = value;
++        if (value & SYS2_STALL) { u->stall_command = true; }
++        if (value & SYS2_CONFIGURED) { device_state(u, u->devstat | DEV_CONFIGURED); }
++        if (value & SYS2_CLEAR_CONFIG) { device_state(u, u->devstat & ~DEV_CONFIGURED); }
++        break;
++    case IRQ_EN: u->irq_enable = value; break;
++    case IRQ_SRC: acknowledge(u, value); break;
++    default: if (offset >= EP_CONFIG) { u->config[(offset - EP_CONFIG) / 4] = value; } break;
++    }
++    if (offset < EP_CONFIG && (offset != IRQ_SRC || u->irq_source)) { kick(u, PACKET_NS); }
++}
++const char *dbusb_access(void *opaque, DB2010Access *a)
++{
++    DB2010Usb *u = opaque;
++    unsigned offset = a->address & 0xfff;
++    if (offset >= SPAN || (offset & 3)) { return "usb_register_unmodeled"; }
++    if (!a->write) { a->value = read_register(u, offset, a->size, a->commit); }
++    else if (a->commit) { write_register(u, offset, a->value, a->size); }
++    if (a->commit && u->trace) {
++        error_report("USB %c %02x %04x pc=%08x", a->write ? 'w' : 'r', offset, a->value, a->pc);
++    }
++    return NULL;
++}
++DB2010Usb *dbusb_new(void (*notify)(void *opaque, DB2010UsbLine line), void *opaque, bool cable)
++{
++    DB2010Usb *u = g_new0(DB2010Usb, 1);
++    u->notify = notify; u->opaque = opaque;
++    u->trace = getenv("W810_USB_TRACE") != NULL;
++    u->unplugged = !cable;
++    u->devstat = cable ? DEV_ATTACHED : 0;
++    u->fd = u->port = -1;
++    u->input = g_byte_array_new();
++    g_queue_init(&u->requests);
++    u->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, bus_step, u);
++    return u;
++}
+diff --git a/hw/arm/db2010-usb.h b/hw/arm/db2010-usb.h
+new file mode 100644
+index 0000000..28db474
+--- /dev/null
++++ b/hw/arm/db2010-usb.h
+@@ -0,0 +1,16 @@
++/* USB device controller of the DB2010 and a cable to the USB port of Linux.
++ * SPDX-License-Identifier: GPL-2.0-or-later */
++#ifndef HW_ARM_DB2010_USB_H
++#define HW_ARM_DB2010_USB_H
++#include "db2010-bus.h"
++
++typedef struct DB2010Usb DB2010Usb;
++typedef enum DB2010UsbLine { DBUSB_GENERAL, DBUSB_PACKET } DB2010UsbLine;
++/* notify() is called for each new event: the controller sees edges. cable: plugged into the computer. */
++DB2010Usb *dbusb_new(void (*notify)(void *opaque, DB2010UsbLine line), void *opaque, bool cable);
++const char *dbusb_access(void *opaque, DB2010Access *a);
++/* Pulls the cable out; the phone notices it as with a real one. */
++void dbusb_unplug(DB2010Usb *u);
++/* Port of the virtual host controller; -1 until the computer has set the phone up. */
++int dbusb_port(const DB2010Usb *u);
++#endif
 diff --git a/hw/arm/db2010.c b/hw/arm/db2010.c
-index f44a17a..f3eb61d 100644
+index f44a17a..1a6fe8e 100644
 --- a/hw/arm/db2010.c
 +++ b/hw/arm/db2010.c
 @@ -60,6 +60,7 @@ static void db2010_init(MachineState *machine)
@@ -4467,8 +5025,16 @@ index f44a17a..f3eb61d 100644
  }
  
  static bool get_research_guards(Object *obj, Error **errp)
+@@ -96,6 +97,7 @@ static void db2010_class_init(ObjectClass *oc, const void *data)
+                                   set_snapshot_chunk);
+     object_class_property_add_str(oc, "progress", get_progress, NULL);
+     object_class_property_add_str(oc, "display", get_display, NULL);
++    object_class_property_add_str(oc, "usb-cable", NULL, set_usb_cable);
+ }
+ 
+ static void db2010_finalize(Object *obj)
 diff --git a/hw/arm/meson.build b/hw/arm/meson.build
-index a5382b3..039c231 100644
+index a5382b3..cda7faf 100644
 --- a/hw/arm/meson.build
 +++ b/hw/arm/meson.build
 @@ -1,9 +1,11 @@
@@ -4483,15 +5049,16 @@ index a5382b3..039c231 100644
    'db2010-checkpoint.c',
    'db2010-time.c',
    'db2010-clock.c',
-@@ -16,6 +18,7 @@ arm_common_ss.add(when: 'CONFIG_DB2010', if_true: files(
+@@ -16,6 +18,8 @@ arm_common_ss.add(when: 'CONFIG_DB2010', if_true: files(
    'db2010-bus-wiring.c',
    'db2010-simple.c',
    'db2010-keypad.c',
 +  'db2010-mstick.c',
++  'db2010-usb.c',
    'db2010-sim-card.c',
    'db2010-simif.c',
    'db2010-register-bank.c',
-@@ -23,6 +26,7 @@ arm_common_ss.add(when: 'CONFIG_DB2010', if_true: files(
+@@ -23,6 +27,7 @@ arm_common_ss.add(when: 'CONFIG_DB2010', if_true: files(
    'db2010-dma.c',
    'db2010-dsp-peer.c',
    'db2010-audio-codec.c',

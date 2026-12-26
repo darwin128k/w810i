@@ -34,7 +34,8 @@ C · QEMU · Meson · Windows and Linux
 | **Sound** | Walkman, ringtones, MP3, AAC from 16 to 48 kHz, AMR voice recordings |
 | **Video** | Built-in and your own clips, silent or with AAC or AMR sound |
 | **FM radio** | Search and volume; the stations are internet streams placed on FM frequencies |
-| **Memory card** | Memory Stick PRO, 16 MB to 2 GB; *File transfer* opens it as a folder on your computer |
+| **Memory card** | Memory Stick PRO, 16 MB to 2 GB |
+| **USB file transfer** | The phone's own firmware serves both disks, phone memory and card; they open as folders on your computer |
 | **Controls** | Click the keys on the phone, click items on its screen, or use the keyboard |
 | **Saving** | Phone memory is written when you close the window or shut the phone down |
 
@@ -42,8 +43,6 @@ Not there yet:
 
 - **No network.** The phone runs without a SIM card, so there are no calls, messages or internet.
 - **USB is always plugged in**, so the phone asks for the USB mode at every start. Choose *Phone mode*.
-- **The phone's own memory is not visible from the computer.** Copy files to the card, then move them
-  with the phone's file manager.
 
 ## How it works
 
@@ -92,6 +91,7 @@ chip platform made for a sibling phone, the W800. Getting from there to a workin
 | Ran at 0.15–0.4 of real speed | One flash command put the whole chip into slow mode, and screen transfers woke the model every 64 ns |
 | Walkman stopped the phone | The DSP playback command was known only from four samples. Now it is parsed field by field |
 | No memory card | The controller was rebuilt from the firmware's own driver |
+| No USB disks | The controller turned out to be the one in TI OMAP; the model connects it to Linux as a real USB device |
 | Music stuttered | Each sound packet was timed from a late wake-up, so the delays added up |
 | Video stopped the phone | Video sets up sound a little differently, and one filter length was read as 32 bits instead of 16 |
 | Radio found a station and ignored it | The firmware flips the interrupt line to catch both edges and reports every other one, so the release of the line matters too |
@@ -139,7 +139,7 @@ At the first start choose *Start phone*, then *Phone mode* and a language.
 | --- | --- |
 | Left button | Press a key, a menu item or a label on the screen; drag the body to move the window |
 | Wheel | Scroll up and down |
-| Right button | Program menu: save, files on the memory card, play/pause, power, always on top, minimize, close |
+| Right button | Program menu: save, files on the phone and card, play/pause, power, always on top, minimize, close |
 | Arrows, Enter | Navigation key |
 | F1, F2 | Left and right selection keys |
 | Esc, Backspace | Back, C |
@@ -148,7 +148,7 @@ At the first start choose *Start phone*, then *Phone mode* and a language.
 | `+` `−`, End | Volume, power |
 
 On Windows the numeric keypad types digits when NumLock is on. The program's own menu and messages
-are in Russian. On Linux the window needs X11 or XWayland, and the sound needs ALSA (with PulseAudio
+follow the language chosen in the phone (English, German, French, Turkish, Russian; English for the others). On Linux the window needs X11 or XWayland, and the sound needs ALSA (with PulseAudio
 or PipeWire install `libasound2-plugins`).
 
 <details>
@@ -189,18 +189,20 @@ The phone is rebuilt from the firmware at every change, so a removed patch leave
 Everything lives in the work folder, `/root/w810/work` by default (inside WSL on Windows):
 `firmware/` holds built phones, `saves/` phone memory, `cards/` memory cards.
 
-Phone memory is saved when the window closes or the phone is shut down with its own power key, unless you choose «Закрыть без сохранения» (close
-without saving). The card is written at once. The previous save stays in `saves/NAME.old.bin`.
+Phone memory is saved when the window closes or the phone is shut down with its own power key, unless you choose *Close
+without saving*. The card is written at once. The previous save stays in `saves/NAME.old.bin`.
 To bring it back while the phone is closed:
 
 ```sh
 build/w810fw flash desk /root/w810/work/saves/desk.old.bin
 ```
 
-To put music and video on the card, choose *File transfer* in the phone's USB menu or «Файлы на карте
-памяти» (files on the memory card) in the program menu. The phone is saved and switched off, and the card opens as a folder.
-Music goes to `MP3`, clips to `MSSEMC/Media files/video`. Then click the phone's screen: the card is
-disconnected and the phone starts again. On Linux this needs root, because the card is mounted.
+To copy files, choose *File transfer* in the phone's USB menu or *Files on the phone and card* in the program
+menu. The phone restarts in its file transfer mode, like the real one, and a folder with both disks opens:
+`Phone memory` and `Memory Stick`. On the card, music goes to `MP3` and clips to `MSSEMC/Media files/video`; the
+phone memory has its own `audio`, `image` and `video`. Then click the phone's screen: the files are written, the
+virtual cable is pulled out and the phone starts again. Copying runs at about 400 KB/s, as with the phone itself.
+This needs the `vhci-hcd` and `usb-storage` modules of Linux, which WSL has, and on Linux it needs root.
 
 Clips of 176×144 with H.263 or MPEG-4 video and AAC sound have been tested:
 
@@ -230,8 +232,9 @@ src/w810i/       emulator.c        starting QEMU, frames, sound, saving
                  touch.c           clicks on the phone's screen
                  keys.c keyboard.c phone keys, computer keys
                  canvas.c text.c   drawing
-                 card.c            the memory card as a folder
+                 disks.c           phone memory and card as folders
                  host.c proc.c     WSL commands, child processes
+                 message.c         texts in the languages of the phone
                  json.c            shortcuts for the JSON of lh
 qemu/            changes to QEMU in one patch
 profiles/        W810 hardware description for the emulator, radio stations

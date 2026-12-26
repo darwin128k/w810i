@@ -3,27 +3,27 @@
 
 const KeyInfo key_info[KEY_COUNT] = {
     /* Порядок важен: круглые кнопки лежат поверх соседних. */
-    [KEY_WALKMAN] = {"walkman", "Walkman", true, 285, 1530, 418, 1745},
-    [KEY_ACTIVITY] = {"activity", "Меню действий", true, 1188, 1530, 1322, 1745},
-    [KEY_SELECT] = {"select", "Выбор", true, 726, 1557, 876, 1707},
-    [KEY_POWER] = {"power", "Питание", false, 330, 172, 480, 250},
-    [KEY_CAMERA] = {"camera", "Камера", false, 1345, 1595, 1420, 1935},
-    [KEY_VOLUME_UP] = {"volume-up", "Громкость +", false, 1345, 385, 1420, 545},
-    [KEY_VOLUME_DOWN] = {"volume-down", "Громкость −", false, 1345, 545, 1420, 705},
-    [KEY_SOFT_LEFT] = {"soft-left", "Левая", false, 330, 1470, 597, 1638},
-    [KEY_BACK] = {"back", "Назад", false, 330, 1638, 597, 1808},
-    [KEY_SOFT_RIGHT] = {"soft-right", "Правая", false, 1008, 1470, 1275, 1638},
-    [KEY_CLEAR] = {"clear", "C", false, 1008, 1638, 1275, 1808},
-#define DIGIT(id, name, label, x, y) [id] = {name, label, false, x, y, (x) + 268, (y) + 108}
+    [KEY_WALKMAN] = {"walkman", "Walkman", MSG_NONE, true, 285, 1530, 418, 1745},
+    [KEY_ACTIVITY] = {"activity", NULL, MSG_KEY_ACTIVITY, true, 1188, 1530, 1322, 1745},
+    [KEY_SELECT] = {"select", NULL, MSG_KEY_SELECT, true, 726, 1557, 876, 1707},
+    [KEY_POWER] = {"power", NULL, MSG_KEY_POWER, false, 330, 172, 480, 250},
+    [KEY_CAMERA] = {"camera", NULL, MSG_KEY_CAMERA, false, 1345, 1595, 1420, 1935},
+    [KEY_VOLUME_UP] = {"volume-up", NULL, MSG_KEY_VOLUME_UP, false, 1345, 385, 1420, 545},
+    [KEY_VOLUME_DOWN] = {"volume-down", NULL, MSG_KEY_VOLUME_DOWN, false, 1345, 545, 1420, 705},
+    [KEY_SOFT_LEFT] = {"soft-left", NULL, MSG_KEY_SOFT_LEFT, false, 330, 1470, 597, 1638},
+    [KEY_BACK] = {"back", NULL, MSG_KEY_BACK, false, 330, 1638, 597, 1808},
+    [KEY_SOFT_RIGHT] = {"soft-right", NULL, MSG_KEY_SOFT_RIGHT, false, 1008, 1470, 1275, 1638},
+    [KEY_CLEAR] = {"clear", "C", MSG_NONE, false, 1008, 1638, 1275, 1808},
+#define DIGIT(id, name, label, x, y) [id] = {name, label, MSG_NONE, false, x, y, (x) + 268, (y) + 108}
     DIGIT(KEY_1, "1", "1", 364, 1870), DIGIT(KEY_2, "2", "2", 669, 1870), DIGIT(KEY_3, "3", "3", 975, 1870),
     DIGIT(KEY_4, "4", "4", 364, 2012), DIGIT(KEY_5, "5", "5", 669, 2012), DIGIT(KEY_6, "6", "6", 975, 2012),
     DIGIT(KEY_7, "7", "7", 364, 2157), DIGIT(KEY_8, "8", "8", 669, 2157), DIGIT(KEY_9, "9", "9", 975, 2157),
     DIGIT(KEY_STAR, "star", "*", 364, 2300), DIGIT(KEY_0, "0", "0", 669, 2300), DIGIT(KEY_HASH, "hash", "#", 975, 2300),
-    [KEY_UP] = {"up", "Вверх", false, 0, 0, 0, 0},
-    [KEY_DOWN] = {"down", "Вниз", false, 0, 0, 0, 0},
-    [KEY_LEFT] = {"left", "Влево", false, 0, 0, 0, 0},
-    [KEY_RIGHT] = {"right", "Вправо", false, 0, 0, 0, 0},
-    [KEY_PLAY_PAUSE] = {"play-pause", "Пуск / пауза", false, 0, 0, 0, 0},
+    [KEY_UP] = {"up", NULL, MSG_KEY_UP, false, 0, 0, 0, 0},
+    [KEY_DOWN] = {"down", NULL, MSG_KEY_DOWN, false, 0, 0, 0, 0},
+    [KEY_LEFT] = {"left", NULL, MSG_KEY_LEFT, false, 0, 0, 0, 0},
+    [KEY_RIGHT] = {"right", NULL, MSG_KEY_RIGHT, false, 0, 0, 0, 0},
+    [KEY_PLAY_PAUSE] = {"play-pause", NULL, MSG_ACT_PLAY, false, 0, 0, 0, 0},
 };
 
 Key key_at(float x, float y)

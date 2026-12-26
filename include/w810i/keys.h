@@ -1,6 +1,7 @@
 /* Кнопки W810: где они на фото и в каком порядке уходят в телефон. */
 #ifndef KEYS_H
 #define KEYS_H
+#include "w810i/message.h"
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -28,7 +29,8 @@ typedef enum Key {
 
 typedef struct KeyInfo {
     const char *name;  /* имя в модели */
-    const char *label; /* подпись для человека */
+    const char *label; /* подпись, одинаковая на всех языках, или NULL */
+    Message text;      /* подпись, если label — NULL */
     bool oval;
     int x0, y0, x1, y1; /* x1 = 0: кнопки нет на фото */
 } KeyInfo;
