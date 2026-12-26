@@ -17,8 +17,8 @@ lh = import('cmake').subproject('lh', options: lh_options).dependency('lh')
 math = meson.get_compiler('c').find_library('m', required: false)
 
 core = static_library('w810i',
-    'src/w810i/emulator.c', 'src/w810i/firmware.c', 'src/w810i/host.c', 'src/w810i/json.c',
-    'src/w810i/keys.c', 'src/w810i/mbn.c', 'src/w810i/proc.c', 'src/w810i/touch.c',
+    'src/w810i/card.c', 'src/w810i/emulator.c', 'src/w810i/firmware.c', 'src/w810i/host.c',
+    'src/w810i/json.c', 'src/w810i/keys.c', 'src/w810i/mbn.c', 'src/w810i/proc.c', 'src/w810i/touch.c',
     include_directories: 'include', dependencies: lh,
     c_args: ['-DW810_FILES="' + root + '"', '-DW810_WORK="' + work + '"', '-DW810_DISTRO="' + distro + '"'])
 core_dep = declare_dependency(link_with: core, include_directories: 'include', dependencies: [lh, math],

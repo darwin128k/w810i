@@ -33,14 +33,17 @@ C · QEMU · Meson · Windows and Linux
 | **Phone** | Start-up menu, setup wizard, standby screen, main menu, settings, file manager, Java games |
 | **Sound** | Walkman, ringtones, MP3, AAC from 16 to 48 kHz, AMR voice recordings |
 | **Video** | Built-in and your own clips, silent or with AAC or AMR sound |
-| **Memory card** | Memory Stick PRO, 16 MB to 2 GB, an ordinary FAT16 image you can copy files to |
+| **FM radio** | Search and volume; the stations are internet streams placed on FM frequencies |
+| **Memory card** | Memory Stick PRO, 16 MB to 2 GB; *File transfer* opens it as a folder on your computer |
 | **Controls** | Click the keys on the phone, click items on its screen, or use the keyboard |
-| **Saving** | Phone memory is written when you close the window |
+| **Saving** | Phone memory is written when you close the window or shut the phone down |
 
 Not there yet:
 
 - **No network.** The phone runs without a SIM card, so there are no calls, messages or internet.
 - **USB is always plugged in**, so the phone asks for the USB mode at every start. Choose *Phone mode*.
+- **The phone's own memory is not visible from the computer.** Copy files to the card, then move them
+  with the phone's file manager.
 
 ## How it works
 
@@ -63,6 +66,8 @@ flowchart LR
 3. **The sound processor is replaced.** The W810 decodes audio on a separate DSP whose code is not
    run here. The emulator understands the commands sent to it and decodes the music itself.
    Video frames are decoded by the firmware.
+   The FM tuner is a small chip on the I²C bus. The emulator answers for it and plays the stream
+   that belongs to the tuned frequency.
 4. **The window is a thin shell.** It shows the frames inside a photo of the phone, plays the sound
    and sends key presses. It is written in C on top of [lh](https://github.com/darwin128k/lh).
 
@@ -89,6 +94,7 @@ chip platform made for a sibling phone, the W800. Getting from there to a workin
 | No memory card | The controller was rebuilt from the firmware's own driver |
 | Music stuttered | Each sound packet was timed from a late wake-up, so the delays added up |
 | Video stopped the phone | Video sets up sound a little differently, and one filter length was read as 32 bits instead of 16 |
+| Radio found a station and ignored it | The firmware flips the interrupt line to catch both edges and reports every other one, so the release of the line matters too |
 | Java games lagged behind the keys | Screen transfers were almost instant, so a game drew about 200 frames a second and the PC fell further and further behind |
 
 Some answers are still assumptions rather than measurements of a real phone, such as the replies of
@@ -104,7 +110,7 @@ and started inside WSL (Ubuntu-24.04, user root), while the window is a normal W
 To build the emulator, install these packages on Linux or in WSL:
 
 ```sh
-apt install git build-essential cmake ninja-build python3 python3-venv pkg-config flex bison libglib2.0-dev zlib1g-dev libopencore-amrnb-dev
+apt install git build-essential cmake ninja-build python3 python3-venv pkg-config flex bison libglib2.0-dev zlib1g-dev libopencore-amrnb-dev curl
 ```
 
 Python is needed only by QEMU's own build system.
@@ -133,7 +139,7 @@ At the first start choose *Start phone*, then *Phone mode* and a language.
 | --- | --- |
 | Left button | Press a key, a menu item or a label on the screen; drag the body to move the window |
 | Wheel | Scroll up and down |
-| Right button | Program menu: save, play/pause, power, always on top, minimize, close |
+| Right button | Program menu: save, files on the memory card, play/pause, power, always on top, minimize, close |
 | Arrows, Enter | Navigation key |
 | F1, F2 | Left and right selection keys |
 | Esc, Backspace | Back, C |
@@ -183,7 +189,7 @@ The phone is rebuilt from the firmware at every change, so a removed patch leave
 Everything lives in the work folder, `/root/w810/work` by default (inside WSL on Windows):
 `firmware/` holds built phones, `saves/` phone memory, `cards/` memory cards.
 
-Phone memory is saved when the window closes, unless you choose «Закрыть без сохранения» (close
+Phone memory is saved when the window closes or the phone is shut down with its own power key, unless you choose «Закрыть без сохранения» (close
 without saving). The card is written at once. The previous save stays in `saves/NAME.old.bin`.
 To bring it back while the phone is closed:
 
@@ -191,20 +197,25 @@ To bring it back while the phone is closed:
 build/w810fw flash desk /root/w810/work/saves/desk.old.bin
 ```
 
-To put music and video on the card while the phone is closed:
-
-```sh
-mount -o loop,offset=65536 /root/w810/work/cards/desk.img /mnt
-cp song.mp3 /mnt/MP3/
-cp clip.mp4 "/mnt/MSSEMC/Media files/video/"
-umount /mnt
-```
+To put music and video on the card, choose *File transfer* in the phone's USB menu or «Файлы на карте
+памяти» (files on the memory card) in the program menu. The phone is saved and switched off, and the card opens as a folder.
+Music goes to `MP3`, clips to `MSSEMC/Media files/video`. Then click the phone's screen: the card is
+disconnected and the phone starts again. On Linux this needs root, because the card is mounted.
 
 Clips of 176×144 with H.263 or MPEG-4 video and AAC sound have been tested:
 
 ```sh
 ffmpeg -i input.mp4 -vf scale=176:144 -r 15 -c:v mpeg4 -b:v 150k -c:a aac -ar 44100 -b:a 64k clip.mp4
 ```
+
+</details>
+
+<details>
+<summary><b>Radio stations</b></summary>
+
+The list is `radio.txt` in the work folder, one station per line: `frequency | name | address`.
+The address is an MP3 stream or an MP3 file. The file is read again each time the radio is switched on.
+The first list comes from [profiles/radio.txt](profiles/radio.txt). Listening needs an internet connection.
 
 </details>
 
@@ -219,10 +230,11 @@ src/w810i/       emulator.c        starting QEMU, frames, sound, saving
                  touch.c           clicks on the phone's screen
                  keys.c keyboard.c phone keys, computer keys
                  canvas.c text.c   drawing
+                 card.c            the memory card as a folder
                  host.c proc.c     WSL commands, child processes
                  json.c            shortcuts for the JSON of lh
 qemu/            changes to QEMU in one patch
-profiles/        W810 hardware description for the emulator
+profiles/        W810 hardware description for the emulator, radio stations
 patches/         firmware patches (.vkp)
 assets/ res/     phone body, font, icons
 scripts/         QEMU build

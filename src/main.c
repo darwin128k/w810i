@@ -1,5 +1,6 @@
 /* w810phone [ВАРИАНТ] — телефон W810 в окне без рамки. Справка: README.md. */
 #include "w810i/canvas.h"
+#include "w810i/card.h"
 #include "w810i/emulator.h"
 #include "w810i/host.h"
 #include "w810i/keyboard.h"
@@ -26,15 +27,23 @@
 #define PI 3.14159265f
 #define TICK_MS 10
 
-typedef enum Action { ACT_SAVE, ACT_PLAY, ACT_POWER, ACT_TOP, ACT_MINIMIZE, ACT_CLOSE, ACT_DISCARD, ACT_COUNT } Action;
+typedef enum Action { ACT_SAVE, ACT_FILES, ACT_PLAY, ACT_POWER, ACT_TOP, ACT_MINIMIZE, ACT_CLOSE, ACT_DISCARD,
+                      ACT_COUNT } Action;
 static const char *const action_text[ACT_COUNT] = {
-    "Сохранить", "Пуск / пауза", "Кнопка питания", "Поверх всех окон", "Свернуть", "Закрыть", "Закрыть без сохранения"};
+    "Сохранить", "Файлы на карте памяти", "Пуск / пауза", "Кнопка питания", "Поверх всех окон", "Свернуть", "Закрыть",
+    "Закрыть без сохранения"};
+/* Пока карта открыта на компьютере, телефон выключен: двое на одной карте её испортят. */
+typedef enum Files { FILES_NONE, FILES_SAVING, FILES_OPEN } Files;
 
 typedef struct App {
     lh_os_app_t app;
     lh_os_window_t window;
     Canvas face, screen, view; /* корпус, экран телефона, готовая картинка окна */
-    Emulator *phone;
+    EmulatorConfig config;
+    Emulator *phone; /* NULL, пока открыты файлы карты */
+    Files files;
+    Card *card;
+    bool files_seen, off_seen; /* на просьбу телефона уже ответили */
     KeyQueue keys;
     Touch touch;
     uint64_t changed_at; /* когда экран телефона менялся */
@@ -111,10 +120,21 @@ static void draw_screen(App *a)
     canvas_scale(&a->screen, &part);
 }
 static bool trouble(const App *a) { return !strncmp(a->status, "ОСТ", strlen("ОСТ")) || !strncmp(a->status, "ош", strlen("ош")); }
+static void draw_notice(App *a, const char *text)
+{
+    Box b = lcd(a);
+    canvas_fill(&a->view, b, 0x101114ff);
+    text_draw_box(&a->view, b.x + b.w / 2.f, b.y + b.h / 2.f, b.w * 0.88f, 12 * a->scale, WHITE, text);
+}
 static void draw(App *a)
 {
     memcpy(a->view.pixels, a->face.pixels, (size_t)a->view.stride * a->view.height);
-    if (a->serial) { draw_screen(a); }
+    if (a->files == FILES_OPEN) {
+        draw_notice(a, a->card ? "Карта памяти открыта на компьютере. Скопируйте файлы и нажмите сюда: телефон включится снова."
+                               : "Не удалось открыть карту памяти. Нажмите сюда, чтобы включить телефон.");
+    } else if (a->serial) {
+        draw_screen(a);
+    }
     for (int i = 0; i < KEY_COUNT; i++) { if (a->keys.down >> i & 1) { outline(a, (Key)i); } }
     /* надписи — на тёмном окошке внизу корпуса; останов важнее подсказки */
     const char *note = a->hover != KEY_NONE && !a->closing && !trouble(a) ? key_info[a->hover].label : a->status;
@@ -162,19 +182,67 @@ static void touch(App *a, float x, float y)
 }
 static void finish(App *a) { a->finished = true; lh_os_app_quit(&a->app); }
 /* Память сломавшегося или ещё не включившегося телефона не сохраняем. */
-static bool worth_saving(App *a) { return !a->finished && a->serial && !trouble(a) && emulator_alive(a->phone); }
+static bool worth_saving(App *a) { return !a->finished && a->phone && a->serial && !trouble(a) && emulator_alive(a->phone); }
+static void set_status(App *a, const char *text)
+{
+    snprintf(a->status, sizeof(a->status), "%s", text);
+    draw(a);
+    present(a, (Box){0, 0, a->width, a->height});
+}
+static void start_phone(App *a)
+{
+    a->phone = emulator_start(&a->config);
+    a->serial = 0;
+    a->files = FILES_NONE;
+    a->files_seen = a->off_seen = false;
+    a->dirty = true;
+}
+static void open_files(App *a)
+{
+    Host host = {.work = a->config.work, .distro = a->config.distro};
+    set_status(a, "открываю карту памяти…");
+    emulator_stop(a->phone);
+    a->phone = NULL;
+    keys_release_all(&a->keys);
+    a->card = card_open(&host, a->config.variant);
+    a->files = FILES_OPEN;
+    set_status(a, "");
+}
+static bool close_files(App *a)
+{
+    if (!a->card) { return true; }
+    set_status(a, "отключаю карту памяти…");
+    if (!card_close(a->card)) {
+        set_status(a, "закройте файлы, открытые с карты, и нажмите ещё раз");
+        return false;
+    }
+    card_free(a->card);
+    a->card = NULL;
+    return true;
+}
+static void toggle_files(App *a)
+{
+    if (a->files == FILES_OPEN) {
+        if (close_files(a)) { start_phone(a); }
+    } else if (a->files == FILES_NONE && !a->closing && a->config.card_mb) {
+        if (!worth_saving(a)) { open_files(a); return; }
+        a->files = FILES_SAVING;
+        emulator_save(a->phone);
+    }
+}
 static void act(App *a, int action)
 {
     a->menu = false;
     a->dirty = true;
     switch (action) {
-    case ACT_SAVE: emulator_save(a->phone); break;
+    case ACT_SAVE: if (a->phone && !a->files) { emulator_save(a->phone); } break;
+    case ACT_FILES: toggle_files(a); break;
     case ACT_PLAY: click_key(a, KEY_PLAY_PAUSE); break;
     case ACT_POWER: click_key(a, KEY_POWER); break;
     case ACT_TOP: a->top = !a->top; lh_os_window_set_topmost(&a->window, a->top); break;
     case ACT_MINIMIZE: lh_os_window_minimize(&a->window); break;
     case ACT_CLOSE:
-        if (a->closing) { break; }
+        if (a->closing || (a->card && !close_files(a))) { break; }
         if (!worth_saving(a)) { finish(a); break; }
         a->closing = true;
         emulator_save(a->phone);
@@ -227,6 +295,7 @@ static void on_input(lh_self_ptr context, const lh_input_event_ptr e)
         } else if (button == lh_input_button_primary) {
             a->mouse = hit(a, x, y);
             a->touch.active = false;
+            if (a->files == FILES_OPEN && on_screen(a, x, y)) { toggle_files(a); break; }
             if (on_screen(a, x, y)) { touch(a, x, y); break; }
             if (a->mouse != KEY_NONE) { keys_press(&a->keys, a->mouse); break; }
             lh_os_window_start_move(&a->window); /* за корпус окно двигает сама система */
@@ -308,8 +377,8 @@ static void run_script(App *a, uint64_t now)
             if (*arg) { click(a, a->menu_box.x + 5, a->menu_box.y + menu_row(a) * (atoi(arg) + 0.5f)); }
         } else if (!strcmp(step, "shot")) { shot(a, arg); }
         else if (!strcmp(step, "stats")) {
-            unsigned packets, loud, gaps;
-            emulator_sound_stats(a->phone, &packets, &loud, &gaps);
+            unsigned packets = 0, loud = 0, gaps = 0;
+            if (a->phone) { emulator_sound_stats(a->phone, &packets, &loud, &gaps); }
             float seconds = (now - a->stats_at) / 1000.f;
             printf("stats fps=%.1f sound=%u/%u (%.1f/s) gaps=%u status=[%s]\n", (a->shown - a->stats_shown) / seconds, packets, loud,
                    (packets - a->stats_sound) / seconds, gaps, a->status);
@@ -323,6 +392,17 @@ static void run_script(App *a, uint64_t now)
 }
 
 /* ---- шаг окна ---- */
+static void show(App *a)
+{
+    if (a->dirty || (a->fresh && a->menu)) { /* меню может закрывать экран */
+        draw(a);
+        present(a, (Box){0, 0, a->width, a->height});
+    } else if (a->fresh) {
+        draw_screen(a);
+        present(a, lcd(a));
+    }
+    a->dirty = a->fresh = false;
+}
 static void on_tick(lh_os_window_t *window, lh_ptr context)
 {
     (void)window;
@@ -330,6 +410,11 @@ static void on_tick(lh_os_window_t *window, lh_ptr context)
     static uint32_t pixels[SCREEN_W * SCREEN_H];
     uint64_t now = lh_os_tick_ms64();
     run_script(a, now);
+    if (!a->phone) {
+        while (keys_step(&a->keys, now)) { a->dirty = true; }
+        show(a);
+        return;
+    }
     while (keys_step(&a->keys, now)) {
         emulator_keys(a->phone, a->keys.down);
         a->dirty = true;
@@ -351,17 +436,17 @@ static void on_tick(lh_os_window_t *window, lh_ptr context)
         if (state == SAVE_DONE) { finish(a); }
         if (state == SAVE_FAILED) { a->closing = false; }
     }
+    if (a->files == FILES_SAVING && !a->closing) {
+        SaveState state = emulator_save_state(a->phone);
+        if (state == SAVE_DONE) { open_files(a); return; }
+        if (state == SAVE_FAILED) { a->files = FILES_NONE; }
+    }
+    if (!a->files_seen && emulator_wants_files(a->phone)) { a->files_seen = true; toggle_files(a); }
+    if (!a->off_seen && emulator_powered_off(a->phone)) { a->off_seen = true; act(a, ACT_CLOSE); }
     char status[sizeof(a->status)];
     emulator_status(a->phone, status, sizeof(status));
     if (strcmp(status, a->status)) { memcpy(a->status, status, sizeof(status)); a->dirty = true; }
-    if (a->dirty || (a->fresh && a->menu)) { /* меню может закрывать экран */
-        draw(a);
-        present(a, (Box){0, 0, a->width, a->height});
-    } else if (a->fresh) {
-        draw_screen(a);
-        present(a, lcd(a));
-    }
-    a->dirty = a->fresh = false;
+    show(a);
 }
 
 /* ---- запуск ---- */
@@ -488,15 +573,16 @@ int main(int argc, char **argv)
         c.log = log;
     }
     if (!setup(a, scale)) { return 1; }
-    a->phone = emulator_start(&c);
+    a->config = c;
+    start_phone(a);
     a->mouse = a->hover = KEY_NONE;
-    a->dirty = true;
     a->stats_at = lh_os_tick_ms64();
     on_tick(&a->window, a);
     lh_os_window_set_on_tick(&a->window, on_tick, a, TICK_MS);
     lh_os_app_run(&a->app);
     lh_os_window_deinit(&a->window); /* окно исчезает сразу, телефон выключается следом */
     emulator_stop(a->phone);
+    card_free(a->card);
     int code = a->failed;
     lh_os_app_deinit(&a->app);
     text_free();

@@ -46,4 +46,5 @@ if [ -f "$work/qemu-ea031" ] && ! cmp -s qemu-system-arm "$work/qemu-ea031"; the
     mv "$work/qemu-ea031" "$work/qemu-ea031.old"
 fi
 cp qemu-system-arm "$work/qemu-ea031"
+[ -f "$work/radio.txt" ] || cp "$root/profiles/radio.txt" "$work/" # станции FM-радио, список можно править
 echo "готово: $work/qemu-ea031"

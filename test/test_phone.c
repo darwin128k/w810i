@@ -1,4 +1,5 @@
 /* Проверки без эмулятора: кнопки, очередь нажатий, процессы, профиль, кадр. */
+#include "w810i/card.h"
 #include "w810i/emulator.h"
 #include "w810i/host.h"
 #include "w810i/json.h"
@@ -144,6 +145,14 @@ int main(int argc, char **argv)
         CHECK(key_at(x, y) == (Key)i);
     }
     CHECK(key_at(800, 900) == KEY_NONE && key_at(0, 0) == KEY_NONE);
+
+    char folder[200];
+    card_folder(&(Host){.work = "/root/w810/work", .distro = "Ubuntu"}, "desk", folder, sizeof(folder));
+#ifdef _WIN32
+    CHECK(!strcmp(folder, "\\\\wsl.localhost\\Ubuntu\\root\\w810\\work\\files\\desk\\Memory Stick"));
+#else
+    CHECK(!strcmp(folder, "/root/w810/work/files/desk/Memory Stick"));
+#endif
 
     KeyQueue q = {0};
     keys_press(&q, KEY_5); keys_press(&q, KEY_5); /* повтор не считается */

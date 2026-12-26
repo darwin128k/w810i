@@ -1,0 +1,12 @@
+# Станции FM-радио: частота в МГц | название | адрес потока MP3 или файл MP3.
+# Программа кладёт копию этого файла в рабочую папку; менять надо копию.
+# Список читается заново при каждом включении радио в телефоне.
+88.3 | FIP | http://icecast.radiofrance.fr/fip-midfi.mp3
+89.1 | Радио Джаз | https://nashe1.hostingradio.ru/jazz-128.mp3
+92.4 | Radio Paradise | http://stream.radioparadise.com/mp3-128
+95.2 | Rock FM | https://nashe1.hostingradio.ru:80/rock-128.mp3
+96.0 | Дорожное радио | https://dorognoe.hostingradio.ru:8000/dorognoe
+98.8 | Radio Swiss Jazz | http://stream.srg-ssr.ch/m/rsj/mp3_128
+100.5 | Radio Ultra | https://nashe1.hostingradio.ru/ultra-128.mp3
+101.8 | Наше Радио | https://nashe1.hostingradio.ru/nashe-128.mp3
+104.0 | Plaza One | http://radio.plaza.one/mp3

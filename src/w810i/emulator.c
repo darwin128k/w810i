@@ -32,7 +32,7 @@ struct Emulator {
     lh_os_condition_t wake;
     uint32_t keys[64];
     unsigned key_count;
-    bool save, quit, alive;
+    bool save, quit, alive, powered_off, wants_files;
     SaveState saving;
     char status[256];
     uint32_t pixels[SCREEN_W * SCREEN_H];
@@ -179,6 +179,10 @@ static bool take_frame(Emulator *e, uint32_t *next, bool *moved)
 {
     Json *display = property(e, "/machine", "display");
     if (!display) { return false; }
+    lh_os_mutex_lock(&e->lock);
+    e->powered_off = lh_web_json_node_get_bool_or(json_get(display, "power_off"), false);
+    e->wants_files = lh_web_json_node_get_bool_or(json_get(display, "file_transfer"), false);
+    lh_os_mutex_unlock(&e->lock);
     const char *hex = json_text(json_get(display, "pixels_hex"));
     if (emulator_decode_frame(hex, next) && memcmp(next, e->pixels, sizeof(e->pixels))) {
         lh_os_mutex_lock(&e->lock);
@@ -446,13 +450,16 @@ void emulator_sound_stats(Emulator *e, unsigned *packets, unsigned *loud, unsign
     *loud = lh_atomic_uint_get_relaxed(&e->loud);
     *gaps = lh_atomic_uint_get_relaxed(&e->gaps);
 }
-bool emulator_alive(Emulator *e)
+static bool ask(Emulator *e, const bool *flag)
 {
     lh_os_mutex_lock(&e->lock);
-    bool alive = e->alive;
+    bool value = *flag;
     lh_os_mutex_unlock(&e->lock);
-    return alive;
+    return value;
 }
+bool emulator_alive(Emulator *e) { return ask(e, &e->alive); }
+bool emulator_powered_off(Emulator *e) { return ask(e, &e->powered_off); }
+bool emulator_wants_files(Emulator *e) { return ask(e, &e->wants_files); }
 void emulator_stop(Emulator *e)
 {
     if (!e) { return; }

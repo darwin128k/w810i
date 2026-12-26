@@ -1,5 +1,5 @@
 diff --git a/accel/tcg/cpu-exec.c b/accel/tcg/cpu-exec.c
-index b2f4c80b55..0f595ba4f4 100644
+index b2f4c80..0f595ba 100644
 --- a/accel/tcg/cpu-exec.c
 +++ b/accel/tcg/cpu-exec.c
 @@ -122,13 +122,23 @@ static void print_delay(const SyncClocks *sc)
@@ -28,7 +28,7 @@ index b2f4c80b55..0f595ba4f4 100644
          = cpu->icount_extra + cpu->neg.icount_decr.u16.low;
      if (sc->diff_clk < max_delay) {
 diff --git a/hw/arm/db2010-aac-lc.c b/hw/arm/db2010-aac-lc.c
-index a2c89fc185..bbd4ec6538 100644
+index a2c89fc..bbd4ec6 100644
 --- a/hw/arm/db2010-aac-lc.c
 +++ b/hw/arm/db2010-aac-lc.c
 @@ -11,25 +11,30 @@
@@ -96,7 +96,7 @@ index a2c89fc185..bbd4ec6538 100644
              memcpy(state->overlap[ch], d->fb_intermed[ch], sizeof(state->overlap[ch]));
          }
 diff --git a/hw/arm/db2010-aac-lc.h b/hw/arm/db2010-aac-lc.h
-index 4119f74e75..66352396bc 100644
+index 4119f74..6635239 100644
 --- a/hw/arm/db2010-aac-lc.h
 +++ b/hw/arm/db2010-aac-lc.h
 @@ -12,9 +12,17 @@ typedef struct DB2010AacLc {
@@ -121,7 +121,7 @@ index 4119f74e75..66352396bc 100644
  #endif
 diff --git a/hw/arm/db2010-amr.c b/hw/arm/db2010-amr.c
 new file mode 100644
-index 0000000000..50d5e875d0
+index 0000000..50d5e87
 --- /dev/null
 +++ b/hw/arm/db2010-amr.c
 @@ -0,0 +1,27 @@
@@ -154,7 +154,7 @@ index 0000000000..50d5e875d0
 +}
 diff --git a/hw/arm/db2010-amr.h b/hw/arm/db2010-amr.h
 new file mode 100644
-index 0000000000..7a8ff4efdd
+index 0000000..7a8ff4e
 --- /dev/null
 +++ b/hw/arm/db2010-amr.h
 @@ -0,0 +1,18 @@
@@ -177,7 +177,7 @@ index 0000000000..7a8ff4efdd
 +                       int16_t output[DB2010_AMR_SAMPLES * 2]);
 +#endif
 diff --git a/hw/arm/db2010-audio-codec.c b/hw/arm/db2010-audio-codec.c
-index 8aebc90980..1f364f7cd1 100644
+index 8aebc90..1f364f7 100644
 --- a/hw/arm/db2010-audio-codec.c
 +++ b/hw/arm/db2010-audio-codec.c
 @@ -16,6 +16,7 @@ static bool layer3_header(const uint8_t *b)
@@ -268,7 +268,7 @@ index 8aebc90980..1f364f7cd1 100644
          info.frame_offset || info.hz != rate || info.channels != channels ||
          info.layer != 3 || info.bitrate_kbps != hdr_bitrate_kbps(b)) {
 diff --git a/hw/arm/db2010-audio-codec.h b/hw/arm/db2010-audio-codec.h
-index af5cb491bc..2cd615e021 100644
+index af5cb49..2cd615e 100644
 --- a/hw/arm/db2010-audio-codec.h
 +++ b/hw/arm/db2010-audio-codec.h
 @@ -5,6 +5,7 @@
@@ -291,7 +291,7 @@ index af5cb491bc..2cd615e021 100644
      uint64_t underruns_offered, underruns_acked;
      unsigned credit, rx_kind;
 diff --git a/hw/arm/db2010-audio-output.c b/hw/arm/db2010-audio-output.c
-index 4820a0ef08..ea7ef3f334 100644
+index 4820a0e..0034069 100644
 --- a/hw/arm/db2010-audio-output.c
 +++ b/hw/arm/db2010-audio-output.c
 @@ -7,6 +7,8 @@
@@ -303,33 +303,102 @@ index 4820a0ef08..ea7ef3f334 100644
  typedef struct AudioPacket {
      unsigned length, offset, frames;
      uint8_t bytes[4096 + 4 + 3840];
-@@ -85,8 +87,10 @@ static void output_packet(void *opaque, const int16_t *pcm, unsigned frames,
-     /* Aligned icount may repay seconds of old CPU lag through idle warps.
-      * Audio must still run at its sample rate. Bound host production to1x,
-      * independently of backend presence/readiness; never wait for a consumer.
+@@ -20,6 +22,7 @@ struct DB2010AudioOutput {
+     bool discontinuity;
+     VMChangeStateEntry *vmstate;
+     int64_t next_host_us;
++    int64_t guest_us;
+     uint64_t paced_packets, waited_us;
+ };
+ static void clear(DB2010AudioOutput *o)
+@@ -77,29 +80,10 @@ static void flush(DB2010AudioOutput *o)
+         if (!o->watch) { db2010_audio_output_reset(o); }
+     }
+ }
+-static void output_packet(void *opaque, const int16_t *pcm, unsigned frames,
+-                          uint64_t sequence, uint64_t first, uint64_t start,
+-                          bool discontinuity, bool eos)
++static void send_packet(DB2010AudioOutput *o, const int16_t *pcm, unsigned frames,
++                        uint64_t sequence, uint64_t first, uint64_t start,
++                        bool discontinuity, bool eos)
+ {
+-    DB2010AudioOutput *o = opaque;
+-    /* Aligned icount may repay seconds of old CPU lag through idle warps.
+-     * Audio must still run at its sample rate. Bound host production to1x,
+-     * independently of backend presence/readiness; never wait for a consumer.
 -     * Late production rebases this presentation-only deadline so no catch-up
 -     * debt is carried into the next block. Guest clocks/timestamps are intact.
+-     * One wait is at most the preceding packet's20ms. Unpaced research stays
+-     * unpaced, and this disposable host deadline never enters a checkpoint. */
+-    if (icount_align_enabled()) {
+-        int64_t now = g_get_monotonic_time();
+-        if (!sequence) { o->next_host_us = 0; }
+-        if (o->next_host_us > now) {
+-            o->waited_us += o->next_host_us - now;
+-            g_usleep(o->next_host_us - now);
+-        }
+-        o->next_host_us = g_get_monotonic_time() +
+-            ((uint64_t)frames * 1000000 + 47999) / 48000;
+-        o->paced_packets++;
+-    }
+     if (!qemu_chr_fe_backend_open(&o->chr)) { return; }
+     if (g_queue_get_length(&o->queue) >= 10) {
+         AudioPacket *head = g_queue_peek_head(&o->queue);
+@@ -121,6 +105,40 @@ static void output_packet(void *opaque, const int16_t *pcm, unsigned frames,
+     g_queue_push_tail(&o->queue, p);
+     flush(o);
+ }
++static void output_packet(void *opaque, const int16_t *pcm, unsigned frames,
++                          uint64_t sequence, uint64_t first, uint64_t start,
++                          bool discontinuity, bool eos)
++{
++    DB2010AudioOutput *o = opaque;
++    /* Aligned icount may repay seconds of old CPU lag through idle warps.
++     * Audio must still run at its sample rate. Bound host production to1x,
++     * independently of backend presence/readiness; never wait for a consumer.
 +     * The deadline advances by exactly one packet, so a late packet is repaid
 +     * by the next ones: rebasing it on every wakeup lost 1-2ms per block and
 +     * starved the player. At most AUDIO_CATCH_UP_US is repaid after a stall,
 +     * less than the player's queue. Guest clocks/timestamps are intact.
-      * One wait is at most the preceding packet's20ms. Unpaced research stays
-      * unpaced, and this disposable host deadline never enters a checkpoint. */
-     if (icount_align_enabled()) {
-@@ -96,8 +100,9 @@ static void output_packet(void *opaque, const int16_t *pcm, unsigned frames,
-             o->waited_us += o->next_host_us - now;
-             g_usleep(o->next_host_us - now);
-         }
--        o->next_host_us = g_get_monotonic_time() +
--            ((uint64_t)frames * 1000000 + 47999) / 48000;
++     * One wait is at most the preceding packet's20ms. Unpaced research stays
++     * unpaced, and this disposable host deadline never enters a checkpoint. */
++    if (icount_align_enabled()) {
++        int64_t now = g_get_monotonic_time();
++        if (!sequence) { o->next_host_us = 0; }
++        if (o->next_host_us > now) {
++            o->waited_us += o->next_host_us - now;
++            g_usleep(o->next_host_us - now);
++        }
 +        /* No deadline yet means that this packet starts the clock. */
 +        o->next_host_us = (o->next_host_us ? MAX(o->next_host_us, now - AUDIO_CATCH_UP_US) : now) +
 +            (int64_t)frames * 1000000 / 48000;
-         o->paced_packets++;
-     }
-     if (!qemu_chr_fe_backend_open(&o->chr)) { return; }
++        o->paced_packets++;
++    }
++    o->guest_us = g_get_monotonic_time();
++    send_packet(o, pcm, frames, sequence, first, start, discontinuity, eos);
++}
++void db2010_audio_output_play(DB2010AudioOutput *o, const int16_t *pcm, unsigned frames)
++{
++    if (!o || !runstate_is_running() || g_get_monotonic_time() - o->guest_us < 60000) { return; }
++    send_packet(o, pcm, frames, 0, 0, 0, false, false);
++}
+ static void event(void *opaque, QEMUChrEvent event)
+ {
+     if (event == CHR_EVENT_OPENED || event == CHR_EVENT_CLOSED) { clear(opaque); }
+diff --git a/hw/arm/db2010-audio-output.h b/hw/arm/db2010-audio-output.h
+index 9d47897..9cbada0 100644
+--- a/hw/arm/db2010-audio-output.h
++++ b/hw/arm/db2010-audio-output.h
+@@ -8,5 +8,7 @@ DB2010AudioOutput *db2010_audio_output_new(DB2010AudioSink *sink);
+ void db2010_audio_output_reset(DB2010AudioOutput *out);
+ void db2010_audio_output_new_stream(DB2010AudioOutput *out);
+ char *db2010_audio_output_status(DB2010AudioOutput *out);
++/* Sound from outside the guest; it gives way to the sound of the guest. */
++void db2010_audio_output_play(DB2010AudioOutput *out, const int16_t *pcm, unsigned frames);
+ void db2010_audio_output_free(DB2010AudioOutput *out);
+ #endif
 diff --git a/hw/arm/db2010-bus-wiring.c b/hw/arm/db2010-bus-wiring.c
-index 58e80e0d92..7d8b7b4983 100644
+index 58e80e0..7d8b7b4 100644
 --- a/hw/arm/db2010-bus-wiring.c
 +++ b/hw/arm/db2010-bus-wiring.c
 @@ -155,7 +155,7 @@ void db2010_register_owners(DB2010MachineState *s)
@@ -381,7 +450,7 @@ index 58e80e0d92..7d8b7b4983 100644
          const DB2010RegMap *map = dbreg_map(r);
          if (dbsys_register(r->address)) {
 diff --git a/hw/arm/db2010-checkpoint-fields.inc b/hw/arm/db2010-checkpoint-fields.inc
-index 1f8bb53ff1..2457d96d17 100644
+index 1f8bb53..2457d96 100644
 --- a/hw/arm/db2010-checkpoint-fields.inc
 +++ b/hw/arm/db2010-checkpoint-fields.inc
 @@ -172,6 +172,7 @@ static void cp_DB2010Panel(Checkpoint *c, DB2010Panel *v)
@@ -401,7 +470,7 @@ index 1f8bb53ff1..2457d96d17 100644
  
  static void cp_DB2010DspPeerRuntime(Checkpoint *c, DB2010DspPeerRuntime *v)
 diff --git a/hw/arm/db2010-checkpoint.c b/hw/arm/db2010-checkpoint.c
-index f3ac048b25..86300a7467 100644
+index f3ac048..86300a7 100644
 --- a/hw/arm/db2010-checkpoint.c
 +++ b/hw/arm/db2010-checkpoint.c
 @@ -193,6 +193,8 @@ static bool cp_fa(Checkpoint *c, DB2010FaTransfer *f)
@@ -428,7 +497,7 @@ index f3ac048b25..86300a7467 100644
      if (s->has_nand && !cp_nand(c, s->nand)) { return false; }
      return !c->invalid && !qemu_file_get_error(c->file);
 diff --git a/hw/arm/db2010-components.h b/hw/arm/db2010-components.h
-index 94b9a7fb23..4458b27682 100644
+index 94b9a7f..8c318d8 100644
 --- a/hw/arm/db2010-components.h
 +++ b/hw/arm/db2010-components.h
 @@ -3,8 +3,12 @@
@@ -468,7 +537,7 @@ index 94b9a7fb23..4458b27682 100644
      uint16_t data_mode, data_mask, data_head, data_count;
      uint8_t data_rx[256], data_training;
      uint64_t data_rx_bytes, data_received, data_autobauds;
-@@ -97,6 +104,7 @@ typedef struct DB2010RegisterBank {
+@@ -97,10 +104,14 @@ typedef struct DB2010RegisterBank {
      bool has_serial, data_uart_flow;
      uint32_t serial_levels;
      bool has_memorystick_slot;
@@ -476,7 +545,14 @@ index 94b9a7fb23..4458b27682 100644
      bool has_f500;
      uint64_t f500_commands;
      DB2010Timer *timer;
-@@ -177,7 +185,7 @@ void display_dma_advance(DB2010Display *s);
++    bool tuner_low; /* GPIO 4: INTX of the FM tuner, idle high */
++    bool usb_transfer; /* the phone waits for a computer in the file transfer mode */
+ } DB2010RegisterBank;
++void db2010_bank_tuner_intx(void *bank, bool low);
+ typedef struct DB2010Display {
+     bool omit_diagnostics;
+     bool has_pdi;
+@@ -177,7 +188,7 @@ void display_dma_advance(DB2010Display *s);
  const DB2010RegMap *db2010_controller_map(void);
  const DB2010RegMap *db2010_region_map(void);
  const DB2010RegMap *db2010_absent_map(void);
@@ -486,7 +562,7 @@ index 94b9a7fb23..4458b27682 100644
  const DB2010RegMap *db2010_startup_map(void);
  const DB2010RegMap *db2010_uart_map(void);
 diff --git a/hw/arm/db2010-config.c b/hw/arm/db2010-config.c
-index 053caee78f..739fd32a35 100644
+index 053caee..739fd32 100644
 --- a/hw/arm/db2010-config.c
 +++ b/hw/arm/db2010-config.c
 @@ -113,7 +113,7 @@ void load_register_contracts(DB2010MachineState *s, QDict *state)
@@ -720,7 +796,7 @@ index 053caee78f..739fd32a35 100644
      if (s->has_nor && !s->nor->mr) {
          error_report("db2010: NOR configuration lacks its prepared array region");
 diff --git a/hw/arm/db2010-cpu.c b/hw/arm/db2010-cpu.c
-index dcb413a29c..09d2bd41db 100644
+index dcb413a..09d2bd4 100644
 --- a/hw/arm/db2010-cpu.c
 +++ b/hw/arm/db2010-cpu.c
 @@ -12,10 +12,22 @@ void db2010_runtime_observe(DB2010MachineState *s)
@@ -785,7 +861,7 @@ index dcb413a29c..09d2bd41db 100644
      if (s->synthetic_kgen && (pc == 0xffff12a2 || pc == 0xffff12be ||
                                (s->kgen_final && pc == 0xffff12c2))) {
 diff --git a/hw/arm/db2010-display.c b/hw/arm/db2010-display.c
-index 9e21ee4081..cb22cdb09d 100644
+index 9e21ee4..7888e4d 100644
 --- a/hw/arm/db2010-display.c
 +++ b/hw/arm/db2010-display.c
 @@ -4,6 +4,17 @@
@@ -806,11 +882,14 @@ index 9e21ee4081..cb22cdb09d 100644
  static void capture_transfer(DB2010Display *s, QDict *event)
  {
      s->pdi_capture_count++;
-@@ -23,13 +34,31 @@ const char *db2010_display_access(void *opaque, DB2010Access *a)
+@@ -21,15 +32,32 @@ const char *db2010_display_access(void *opaque, DB2010Access *a)
+                                      a->write, &a->value);
+     if (fault) { return fault; }
      if (s->dma->config.display_partial && preview.state.transfers != s->pdi.state.transfers) {
-         DB2010Panel panel = *s->panel;
-         fault = dbpanel_packet(&panel, &preview);
+-        DB2010Panel panel = *s->panel;
+-        fault = dbpanel_packet(&panel, &preview);
 -        if (fault) { return fault; }
++        fault = dbpanel_check(s->panel, &preview);
 +        if (fault) {
 +            if (preview.config.w810_cold_latches) {
 +                fprintf(stderr, "W810 PDI rejected %s PC=%08x packet:", fault, a->pc);
@@ -840,7 +919,7 @@ index 9e21ee4081..cb22cdb09d 100644
          if (s->omit_diagnostics) {
              s->pdi_capture_count++;
              return fault;
-@@ -82,7 +111,10 @@ const char *display_dma_fault(DB2010Display *s)
+@@ -82,7 +110,10 @@ const char *display_dma_fault(DB2010Display *s)
      static const uint8_t rs[] = {0,0,0,0,0,0,1,1,0,0};
      uint8_t selected[10]; memcpy(selected, s->pdi.state.packet, 10);
      if (s->dma->config.display_partial) { selected[6] = selected[7] = 0; }
@@ -852,7 +931,7 @@ index 9e21ee4081..cb22cdb09d 100644
          return "display_dma_gram_selection_unmodeled";
      }
      if (s->dma->config.display_partial) {
-@@ -90,7 +122,7 @@ const char *display_dma_fault(DB2010Display *s)
+@@ -90,7 +121,7 @@ const char *display_dma_fault(DB2010Display *s)
              s->pdi.state.dma_bytes / 3 * 2 : s->pdi.state.dma_bytes);
          if (fault) { return fault; }
      }
@@ -861,7 +940,7 @@ index 9e21ee4081..cb22cdb09d 100644
          return "display_dma_source_address_unmodeled";
      }
      DB2010MemoryView view;
-@@ -130,6 +162,7 @@ static void display_pixels(DB2010Display *s, const uint8_t *data, unsigned bytes
+@@ -130,6 +161,7 @@ static void display_pixels(DB2010Display *s, const uint8_t *data, unsigned bytes
  
  static void display_first_burst(DB2010Display *s)
  {
@@ -869,7 +948,7 @@ index 9e21ee4081..cb22cdb09d 100644
      if (s->dma->config.display_stream && s->display_first_burst_done) {
          g_byte_array_set_size(s->display_pixels, 0);
          qobject_unref(s->display_bursts);s->display_bursts = qlist_new();
-@@ -162,7 +195,7 @@ static void display_first_burst(DB2010Display *s)
+@@ -162,7 +194,7 @@ static void display_first_burst(DB2010Display *s)
      s->display_first_burst_done = true;
      if (s->dma->config.display_frame) {
          s->display_source = source; s->display_started = (*s->time.count);
@@ -878,7 +957,7 @@ index 9e21ee4081..cb22cdb09d 100644
      }
  }
  
-@@ -186,7 +219,7 @@ static bool display_burst(DB2010Display *s)
+@@ -186,7 +218,7 @@ static bool display_burst(DB2010Display *s)
  {
      uint32_t source = s->dma->state.channel[5][0]; unsigned n = MIN(16, s->pdi.state.dma_bytes);
      if (s->dma->state.channel[5][4] != 0xea53 || n != 16 || source % 4 ||
@@ -887,7 +966,7 @@ index 9e21ee4081..cb22cdb09d 100644
          db2010_link_stop(&s->faults, "display_dma_progress_unmodeled", source, n); return false;
      }
      DB2010MemoryView view;
-@@ -204,7 +237,7 @@ DB2010MemoryView *r = db2010_memory_view(&s->memory, source, n, &view);
+@@ -204,7 +236,7 @@ DB2010MemoryView *r = db2010_memory_view(&s->memory, source, n, &view);
          qlist_append(s->display_bursts, burst);
      }
      display_pixels(s, data, n);
@@ -896,7 +975,7 @@ index 9e21ee4081..cb22cdb09d 100644
  
      return true;
  }
-@@ -216,14 +249,12 @@ static void display_complete(DB2010Display *s)
+@@ -216,14 +248,12 @@ static void display_complete(DB2010Display *s)
      if (s->dma->config.display_stream) {
          s->display_frame_count++;
          QDict *frame = qdict_new();GString *hex = g_string_sized_new(s->display_pixels->len * 2);
@@ -913,6 +992,14 @@ index 9e21ee4081..cb22cdb09d 100644
              }
              qdict_put_int(frame, "cursor_start", s->panel->started_cursor);
              qdict_put_int(frame, "cursor_end", s->panel->cursor);
+@@ -247,6 +277,7 @@ static void display_complete(DB2010Display *s)
+             qobject_unref(qlist_pop(s->display_frames));
+         }
+     }
++    dbpanel_latch(s->panel); /* The firmware sends a whole update in one DMA. */
+     db2010_signal_set(&s->pdi_irq, true);
+ 
+ }
 @@ -303,7 +334,7 @@ void db2010_display_export(DB2010Display *model, QDict *snapshot)
              GString *hex = g_string_sized_new(model->display_pixels->len * 2);
              for (unsigned i = 0; i < model->display_pixels->len; i++) { g_string_append_printf(hex, "%02x", model->display_pixels->data[i]); }
@@ -923,7 +1010,7 @@ index 9e21ee4081..cb22cdb09d 100644
              qdict_put_int(frame, "started", model->display_started);
              qdict_put_int(frame, "completed", model->display_completed);
 diff --git a/hw/arm/db2010-dsp-peer.c b/hw/arm/db2010-dsp-peer.c
-index 8b38516ea9..c0644e5377 100644
+index 8b38516..c0644e5 100644
 --- a/hw/arm/db2010-dsp-peer.c
 +++ b/hw/arm/db2010-dsp-peer.c
 @@ -7,6 +7,17 @@
@@ -1145,7 +1232,7 @@ index 8b38516ea9..c0644e5377 100644
      }
 diff --git a/hw/arm/db2010-edsp.c b/hw/arm/db2010-edsp.c
 new file mode 100644
-index 0000000000..d5d5cb7390
+index 0000000..d5d5cb7
 --- /dev/null
 +++ b/hw/arm/db2010-edsp.c
 @@ -0,0 +1,79 @@
@@ -1229,7 +1316,7 @@ index 0000000000..d5d5cb7390
 +    return NULL;
 +}
 diff --git a/hw/arm/db2010-f500-port.c b/hw/arm/db2010-f500-port.c
-index 16badb76af..d115d0c1f2 100644
+index 16badb7..d115d0c 100644
 --- a/hw/arm/db2010-f500-port.c
 +++ b/hw/arm/db2010-f500-port.c
 @@ -1,6 +1,7 @@
@@ -1275,7 +1362,7 @@ index 16badb76af..d115d0c1f2 100644
      if (p->state.strobe_high) { return "f500_port_strobe_incomplete"; }
      p->state.word = word;
 diff --git a/hw/arm/db2010-fa-mailbox.c b/hw/arm/db2010-fa-mailbox.c
-index f170a835b8..548c6d644b 100644
+index f170a83..548c6d6 100644
 --- a/hw/arm/db2010-fa-mailbox.c
 +++ b/hw/arm/db2010-fa-mailbox.c
 @@ -39,7 +39,13 @@ static const char *dbfm_stage_empty(DB2010FaMailbox *m, const DB2010MailboxEvent
@@ -1300,7 +1387,7 @@ index f170a835b8..548c6d644b 100644
 -void dbfm_reset(DB2010FaMailbox *mailbox) { memset(mailbox, 0, sizeof(*mailbox)); }
 +void dbfm_reset(DB2010FaMailbox *mailbox) { bool w810 = mailbox->w810_control2; memset(mailbox, 0, sizeof(*mailbox)); mailbox->w810_control2 = w810; }
 diff --git a/hw/arm/db2010-fa-mailbox.h b/hw/arm/db2010-fa-mailbox.h
-index a65d836a7b..0a902954ae 100644
+index a65d836..0a90295 100644
 --- a/hw/arm/db2010-fa-mailbox.h
 +++ b/hw/arm/db2010-fa-mailbox.h
 @@ -20,6 +20,7 @@ typedef struct DB2010FaMailbox {
@@ -1311,8 +1398,611 @@ index a65d836a7b..0a902954ae 100644
  } DB2010FaMailbox;
  
  bool dbfm_contains(uint32_t address, unsigned size);
+diff --git a/hw/arm/db2010-fm-radio.c b/hw/arm/db2010-fm-radio.c
+index c97399b..1591545 100644
+--- a/hw/arm/db2010-fm-radio.c
++++ b/hw/arm/db2010-fm-radio.c
+@@ -1,179 +1,389 @@
+-/* Compiled DB2010 component. SPDX-License-Identifier: GPL-2.0-or-later */
++/* Philips TEA5764 FM tuner on the I2C bus and the sound of its stations.
++ * Registers follow the public TEA5764 driver of Linux. The stations come from radio.txt in the
++ * working directory; levels are ideal and RDS never locks. SPDX-License-Identifier: GPL-2.0-or-later */
+ #include "qemu/osdep.h"
+-#include "qemu/bswap.h"
+-#include "qobject/qdict.h"
+-#include "qobject/qlist.h"
++#include "qemu/thread.h"
++#include "qemu/lockable.h"
++#include "qemu/timer.h"
+ #include "db2010-fm-radio.h"
+ #include "db2010-i2c.h"
++#include "db2010-audio-output.h"
++#include "db2010-audio-resample.h"
++#include "db2010-minimp3/minimp3.h"
+ 
+-bool dbfr_byte_known(const DB2010FmRadio *f, uint8_t value)
++enum { /* registers in read order */
++    TEA_INT, TEA_FRQSET, TEA_TNCTRL, TEA_FRQCHK, TEA_TUNCHK, TEA_TEST, TEA_RDSSTAT, TEA_RDSLB,
++    TEA_RDSPB, TEA_RDSBC, TEA_RDSCTRL, TEA_RDSBBL, TEA_MANID, TEA_CHIPID,
++};
++QEMU_BUILD_BUG_ON(TEA_CHIPID + 1 != DBFR_REGISTERS);
++#define TEA_BAND_LIMIT 0x01  /* TEA_INT: mask in the low byte, flag in the high one */
++#define TEA_READY 0x02
++#define TEA_SEARCH_UP 0x8000 /* TEA_FRQSET */
++#define TEA_SEARCH 0x4000
++#define TEA_POWER 0x4000     /* TEA_TNCTRL */
++#define TEA_MUTE 0x0080
++#define TEA_HIGH_SIDE 0x0010
++/* An instant answer overtakes the driver of the firmware. */
++#define TUNING_MS 20
++#define SEARCH_MS 300        /* and 5 ms for every 100 kHz passed */
++#define BAND_LOW 87500
++#define BAND_HIGH 108000
++
++/* ---- stations: "88.3 | Name | address" ---- */
++typedef struct Station { unsigned khz; char *source; } Station;
++static Station stations[64];
++static unsigned station_count;
++
++static void load_stations(void)
+ {
+-    for (unsigned i = 0; i < f->config.count; i++) {
+-        if (f->state.used < f->config.size[i] &&
+-            !memcmp(f->state.pending, f->config.allowed[i], f->state.used) &&
+-            f->config.allowed[i][f->state.used] == value) { return true; }
++    g_autofree char *text = NULL;
++    while (station_count) { g_free(stations[--station_count].source); }
++    if (!g_file_get_contents("radio.txt", &text, NULL, NULL)) { return; }
++    g_auto(GStrv) lines = g_strsplit(text, "\n", -1);
++    for (char **line = lines; *line && station_count < ARRAY_SIZE(stations); line++) {
++        g_auto(GStrv) part = g_strsplit(*line, "|", 3);
++        if (g_strv_length(part) < 3 || part[0][0] == '#') { continue; }
++        unsigned khz = (unsigned)(g_ascii_strtod(part[0], NULL) * 1000 + 0.5);
++        if (khz < BAND_LOW || khz > BAND_HIGH) { continue; }
++        stations[station_count++] = (Station){khz, g_strdup(g_strstrip(part[2]))};
+     }
+-    return false;
+ }
+-
+-bool dbfr_frame_known(const DB2010FmRadio *f)
++/* The tuner hears a station within 60 kHz of its frequency. */
++static const Station *station_at(unsigned khz)
+ {
+-    for (unsigned i = 0; i < f->config.count; i++) {
+-        if (f->state.used == f->config.size[i] &&
+-            !memcmp(f->state.pending, f->config.allowed[i], f->state.used)) { return true; }
++    for (unsigned i = 0; i < station_count; i++) {
++        if (khz + 60 >= stations[i].khz && khz <= stations[i].khz + 60) { return &stations[i]; }
+     }
+-    return false;
++    return NULL;
+ }
+-
+-typedef enum DB2010FmEventKind {
+-    DBFR_EVENT_SELECT,
+-    DBFR_EVENT_READ_ADDRESS,
+-    DBFR_EVENT_STAGE,
+-    DBFR_EVENT_TRANSMIT,
+-    DBFR_EVENT_STOP,
+-    DBFR_EVENT_COMPLETE,
+-    DBFR_EVENT_UNSUPPORTED,
+-} DB2010FmEventKind;
+-
+-typedef struct DB2010FmEvent {
+-    DB2010FmEventKind kind;
+-    uint32_t value;
+-    uint64_t now;
+-} DB2010FmEvent;
+-
+-static void dbfr_frame_complete(DB2010FmRadio *f)
++static unsigned next_station(unsigned khz, bool up)
+ {
+-    memcpy(f->state.latest, f->state.pending, f->state.used);
+-    f->state.latest_size = f->state.used;
+-    f->state.frames++;
+-    f->state.bytes += f->state.used;
+-    f->state.active = DBFR_IDLE;
+-    f->state.used = 0;
++    unsigned found = 0;
++    for (unsigned i = 0; i < station_count; i++) {
++        unsigned at = stations[i].khz;
++        if (up ? at > khz + 60 && (!found || at < found) : at + 60 < khz && at > found) { found = at; }
++    }
++    return found;
+ }
+ 
+-static const char *dbfr_select(DB2010FmRadio *f, DB2010I2c *t)
++/* ---- tuning ---- */
++static unsigned pll_to_khz(const DB2010FmRadio *f, unsigned pll)
+ {
+-    f->state.active = DBFR_SELECTED;
+-    f->state.used = 0;
+-    t->state.staged = 0x20;
+-    return NULL;
++    return (pll * 8192 + (f->state.regs[TEA_TNCTRL] & TEA_HIGH_SIDE ? -225000 : 225000) + 500) / 1000;
+ }
+-
+-static const char *dbfr_address_ready(DB2010I2c *t,
+-                                      const DB2010FmEvent *e)
++static unsigned khz_to_pll(const DB2010FmRadio *f, unsigned khz)
++{
++    return (khz * 1000 + (f->state.regs[TEA_TNCTRL] & TEA_HIGH_SIDE ? 225000 : -225000) + 4096) / 8192;
++}
++static bool powered(const DB2010FmRadio *f) { return f->state.regs[TEA_TNCTRL] & TEA_POWER; }
++unsigned dbfr_listening_khz(const DB2010FmRadio *f)
++{
++    return !f->config.enabled || !powered(f) || (f->state.regs[TEA_TNCTRL] & TEA_MUTE) ? 0 :
++        pll_to_khz(f, f->state.regs[TEA_FRQCHK] & 0x3fff);
++}
++/* INTX stays low while an enabled flag is set. */
++static void update_intx(DB2010FmRadio *f)
++{
++    uint16_t flags = f->state.regs[TEA_INT];
++    if (f->intx) { f->intx(f->intx_opaque, (flags >> 8) & flags); }
++}
++static void tuned(void *opaque)
+ {
+-    if (e->kind != DBFR_EVENT_TRANSMIT || t->state.staged != 0x20) {
+-        return "fm_i2c_sequence_unmodeled";
++    DB2010FmRadio *f = opaque;
++    f->state.regs[TEA_INT] |= f->state.result << 8;
++    f->state.result = 0;
++    update_intx(f);
++}
++static void tune(DB2010FmRadio *f)
++{
++    uint16_t *r = f->state.regs, set = r[TEA_FRQSET];
++    unsigned pll = set & 0x3fff, khz = pll_to_khz(f, pll), from = khz, ms = TUNING_MS;
++    r[TEA_INT] &= 0x00ff; /* the answers of the last tuning are gone */
++    f->state.result = TEA_READY;
++    if (set & TEA_SEARCH) {
++        khz = next_station(khz, set & TEA_SEARCH_UP);
++        if (!khz) {
++            khz = set & TEA_SEARCH_UP ? BAND_HIGH : BAND_LOW;
++            f->state.result |= TEA_BAND_LIMIT;
++        }
++        pll = khz_to_pll(f, khz);
++        ms = SEARCH_MS + (khz > from ? khz - from : from - khz) / 20;
+     }
+-    t->state.staged = -1;
++    bool heard = station_at(khz);
++    r[TEA_FRQCHK] = pll;
++    /* IF count of a tuned carrier, level, PLL lock, stereo pilot */
++    r[TEA_TUNCHK] = 0x37 << 9 | (heard ? 12 : 1) << 4 | 0x8 | (heard ? 0x4 : 0);
++    if (f->intx) { timer_mod(f->tuning, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + ms * SCALE_MS); }
++}
++static void write_registers(DB2010FmRadio *f)
++{
++    static const uint8_t tuner[] = {TEA_FRQSET, TEA_TNCTRL, TEA_TEST, TEA_RDSCTRL, TEA_RDSBBL};
++    const uint8_t *order = f->state.rds ? tuner + 3 : tuner, *p = f->state.pending;
++    unsigned words = f->state.rds ? 2 : 5, used = f->state.used;
++    uint16_t *r = f->state.regs;
++    bool was = powered(f);
++    if (!f->state.rds && used) { r[TEA_INT] = (r[TEA_INT] & 0xff00) | *p++; used--; }
++    for (unsigned i = 0; i < words && 2 * i + 1 < used; i++) { r[order[i]] = p[2 * i] << 8 | p[2 * i + 1]; }
++    if (powered(f) && !was) { load_stations(); }
++    if (powered(f) && !f->state.rds && used >= 4) { tune(f); }
++}
++
++/* ---- I2C: 20/21 all registers, 22/23 only the RDS ones ---- */
++static void request(DB2010I2c *t, DB2010I2cPeerPhase step, unsigned operation, unsigned mask, uint64_t now)
++{
+     t->state.irq_pending = false;
+     t->state.control = 0x80;
+-    t->state.peer_step = DBI_PEER_ADDRESS_PENDING;
+-    dbi_request(t, DBI_TRANSMIT, 0, e->now);
+-    return NULL;
++    t->state.peer_step = step;
++    dbi_request(t, operation, mask, now);
+ }
+-
+-static const char *dbfr_payload_ready(DB2010FmRadio *f, DB2010I2c *t,
+-                                      const DB2010FmEvent *e)
++/* Called when the bus is idle again: the interrupt may start the next transfer at once. */
++void dbfr_complete(DB2010FmRadio *f)
+ {
+-    switch (e->kind) {
+-    case DBFR_EVENT_STAGE:
+-        if (e->value > 255 || !dbfr_byte_known(f, e->value)) {
+-            return "fm_i2c_payload_unmodeled";
+-        }
+-        t->state.staged = e->value;
++    if (f->state.active == DBFR_WRITING) {
++        write_registers(f);
++        memcpy(f->state.latest, f->state.pending, f->state.used);
++        f->state.latest_size = f->state.used;
++    }
++    f->state.frames++;
++    f->state.bytes += f->state.used;
++    f->state.active = DBFR_IDLE;
++    f->state.used = 0;
++    update_intx(f);
++}
++static uint8_t read_byte(DB2010FmRadio *f)
++{
++    unsigned at = f->state.used++, word = (f->state.rds ? TEA_RDSSTAT : 0) + at / 2;
++    uint16_t value = word == TEA_MANID ? 0x002b : word == TEA_CHIPID ? 0x5764 :
++        word < DBFR_REGISTERS ? f->state.regs[word] : 0xffff;
++    if (!word) { f->state.regs[TEA_INT] &= 0x00ff; } /* reading clears the flags */
++    return at & 1 ? value : value >> 8;
++}
++const char *dbfr_transport(DB2010I2c *t, unsigned off, uint64_t now, uint32_t *value, bool *handled)
++{
++    DB2010FmRadio *f = t->fm;
++    DB2010I2cPeerPhase step = t->state.peer_step;
++    bool stage = off == 0 && t->state.staged < 0, send = off == 2 && *value == 0x80 && t->state.staged >= 0;
++    *handled = true;
++    if (f->config.enabled && step == DBI_PEER_ADDRESS_READY && stage && *value >= 0x20 && *value <= 0x23) {
++        f->state.active = *value & 1 ? DBFR_READING : DBFR_WRITING;
++        f->state.rds = *value & 2;
++        f->state.used = 0;
++        t->state.staged = *value;
+         return NULL;
+-    case DBFR_EVENT_TRANSMIT:
+-        f->state.pending[f->state.used++] = t->state.staged;
++    }
++    if (!f->state.active) { *handled = false; return NULL; }
++    if (step == DBI_PEER_ADDRESS_READY && send) {
+         t->state.staged = -1;
+-        t->state.irq_pending = false;
+-        t->state.control = 0x80;
+-        t->state.peer_step = DBI_PEER_BYTE_PENDING;
+-        dbi_request(t, DBI_TRANSMIT, 0, e->now);
++        request(t, f->state.active == DBFR_READING ? DBI_PEER_READ_ADDRESS_PENDING : DBI_PEER_ADDRESS_PENDING,
++                DBI_TRANSMIT, 0, now);
+         return NULL;
+-    case DBFR_EVENT_STOP:
+-        if (!dbfr_frame_known(f)) {
+-            return "fm_i2c_short_frame_unmodeled";
+-        }
+-        t->state.irq_pending = false;
+-        t->state.control = 0x80;
+-        t->state.peer_step = DBI_PEER_STOP_PENDING;
+-        dbi_request(t, DBI_STOP, 0x10, e->now);
++    }
++    if (off == 2 && *value == 0x90 && t->state.staged < 0) {
++        t->pmic->state.extra_receive_more = DBPMIC_FINAL_NACK;
++        request(t, DBI_PEER_STOP_PENDING, DBI_STOP, 0x10, now);
+         return NULL;
+-    default:
+-        return "fm_i2c_sequence_unmodeled";
+     }
++    if (f->state.active == DBFR_READING) {
++        if ((step == DBI_PEER_RECEIVE_READY || step == DBI_PEER_READ_COMPLETE) &&
++            off == 2 && (*value == 0x80 || *value == 0x84)) {
++            t->state.received = read_byte(f);
++            t->pmic->state.extra_receive_more = *value == 0x84 ? DBPMIC_MORE_ACK : DBPMIC_FINAL_NACK;
++            request(t, DBI_PEER_RECEIVE_PENDING, DBI_RECEIVE, 0, now);
++            update_intx(f);
++            return NULL;
++        }
++    } else if (step == DBI_PEER_FIRST_BYTE_READY || step == DBI_PEER_DATA_READY) {
++        if (stage && *value <= 255 && f->state.used < DBFR_MAX_BYTES) { t->state.staged = *value; return NULL; }
++        if (send) {
++            f->state.pending[f->state.used++] = t->state.staged;
++            t->state.staged = -1;
++            request(t, DBI_PEER_BYTE_PENDING, DBI_TRANSMIT, 0, now);
++            return NULL;
++        }
++    }
++    return "fm_i2c_sequence_unmodeled";
++}
++void dbfr_reset(DB2010FmRadio *f)
++{
++    f->state = (DB2010FmRadioRuntime){0};
++    if (f->tuning) { timer_del(f->tuning); }
++    update_intx(f);
+ }
+ 
+-static const char *dbfr_selected(DB2010FmRadio *f, DB2010I2c *t,
+-                                 const DB2010FmEvent *e)
+-{
+-    switch (t->state.peer_step) {
+-    case DBI_PEER_ADDRESS_READY:
+-        return dbfr_address_ready(t, e);
+-    case DBI_PEER_FIRST_BYTE_READY:
+-    case DBI_PEER_DATA_READY:
+-        return dbfr_payload_ready(f, t, e);
+-    default:
+-        return "fm_i2c_sequence_unmodeled";
++/* ---- sound: a thread reads and decodes MP3, a host timer hands it out ---- */
++#define RING_FRAMES (48000 * 3)
++#define READY_FRAMES 24000
++#define PACKET_FRAMES 960
++#define PACKET_MS 20
++
++typedef struct Receiver {
++    QemuThread thread;
++    QemuMutex lock;
++    QemuCond room;
++    char *source;
++    bool stop, playing;
++    int fd;
++    GPid curl;
++    int16_t ring[RING_FRAMES * 2];
++    unsigned head, count;
++} Receiver;
++static struct {
++    QEMUTimer *timer;
++    const DB2010FmRadio *radio;
++    const DB2010Pmic *pmic;
++    struct DB2010AudioOutput *output;
++    Receiver *receiver;
++    int64_t next_ms;
++} sound;
++
++static bool keep(Receiver *r, const int16_t *pcm, unsigned frames)
++{
++    QEMU_LOCK_GUARD(&r->lock);
++    while (!r->stop && r->count + frames > RING_FRAMES) { qemu_cond_wait(&r->room, &r->lock); }
++    for (unsigned i = 0; !r->stop && i < frames; i++) {
++        unsigned at = (r->head + r->count++) % RING_FRAMES;
++        r->ring[at * 2] = pcm[i * 2]; r->ring[at * 2 + 1] = pcm[i * 2 + 1];
+     }
++    return !r->stop;
+ }
+-
+-static const char *dbfr_dispatch(DB2010FmRadio *f, DB2010I2c *t,
+-                                 const DB2010FmEvent *e)
++static bool open_source(Receiver *r)
+ {
+-    switch (e->kind) {
+-    case DBFR_EVENT_COMPLETE:
+-        dbfr_frame_complete(f);
+-        return NULL;
+-    case DBFR_EVENT_READ_ADDRESS:
+-        return "fm_i2c_read_unmodeled";
+-    case DBFR_EVENT_SELECT:
+-        return dbfr_select(f, t);
+-    default:
+-        switch (f->state.active) {
+-        case DBFR_SELECTED:
+-            return dbfr_selected(f, t, e);
+-        case DBFR_IDLE:
+-            return NULL; /* The transport adapter declines ownership. */
+-        default:
+-            g_assert_not_reached();
++    QEMU_LOCK_GUARD(&r->lock);
++    if (r->stop) { return false; }
++    if (!strstr(r->source, "://")) { r->fd = open(r->source, O_RDONLY | O_CLOEXEC); return true; }
++    const char *command[] = {"curl", "-sfL", "--connect-timeout", "10", "--", r->source, NULL};
++    if (!g_spawn_async_with_pipes(NULL, (char **)command, NULL, G_SPAWN_SEARCH_PATH | G_SPAWN_DO_NOT_REAP_CHILD |
++                                  G_SPAWN_STDERR_TO_DEV_NULL, NULL, NULL, &r->curl, NULL, &r->fd, NULL, NULL)) {
++        r->fd = -1; r->curl = 0;
++    }
++    return true;
++}
++static void close_source(Receiver *r)
++{
++    qemu_mutex_lock(&r->lock);
++    GPid curl = r->curl;
++    r->curl = 0;
++    qemu_mutex_unlock(&r->lock);
++    if (r->fd >= 0) { close(r->fd); r->fd = -1; }
++    if (curl) { kill(curl, SIGTERM); waitpid(curl, NULL, 0); }
++}
++static void decode_source(Receiver *r)
++{
++    static const unsigned enough = 16 * 1024;
++    g_autofree uint8_t *data = g_malloc(enough * 2);
++    unsigned have = 0;
++    mp3dec_t decoder;
++    DB2010AudioResampler resampler = {0};
++    int rate = 0;
++    bool more = true;
++    mp3dec_init(&decoder);
++    while (more || have) {
++        while (more && have < enough) {
++            ssize_t n = read(r->fd, data + have, enough * 2 - have);
++            if (n < 0 && errno == EINTR) { continue; }
++            if (n <= 0) { more = false; } else { have += n; }
+         }
++        int16_t pcm[MINIMP3_MAX_SAMPLES_PER_FRAME], stereo[1152 * 2], out[(1152 * 6 + 8) * 2];
++        mp3dec_frame_info_t info;
++        int frames = mp3dec_decode_frame(&decoder, data, have, pcm, &info);
++        if (!info.frame_bytes) { break; }
++        have -= info.frame_bytes;
++        memmove(data, data + info.frame_bytes, have);
++        if (!frames || !db2010_audio_rate_supported(info.hz)) { continue; }
++        if (info.hz != rate) { rate = info.hz; resampler = (DB2010AudioResampler){0}; }
++        for (int i = 0; i < frames; i++) {
++            stereo[i * 2] = pcm[i * info.channels]; stereo[i * 2 + 1] = pcm[(i + 1) * info.channels - 1];
++        }
++        if (!keep(r, out, db2010_audio_resample(&resampler, stereo, frames, out, false, rate))) { return; }
+     }
+ }
+-
+-void dbfr_complete(DB2010FmRadio *f)
++static void *receive(void *opaque)
+ {
+-    DB2010FmEvent e = {.kind = DBFR_EVENT_COMPLETE};
+-
+-    dbfr_dispatch(f, NULL, &e);
++    Receiver *r = opaque;
++    while (open_source(r)) {
++        if (r->fd >= 0) { decode_source(r); }
++        close_source(r);
++        /* A file starts again at once, a lost stream after a pause. */
++        for (int i = 0; i < 20 && !qatomic_read(&r->stop); i++) { g_usleep(strstr(r->source, "://") ? 100000 : 5000); }
++    }
++    return NULL;
+ }
+-
+-void dbfr_reset(DB2010FmRadio *d)
++static void receiver_stop(void)
+ {
+-    d->state = (DB2010FmRadioRuntime){0};
++    Receiver *r = sound.receiver;
++    if (!r) { return; }
++    qemu_mutex_lock(&r->lock);
++    qatomic_set(&r->stop, true);
++    if (r->curl) { kill(r->curl, SIGTERM); }
++    qemu_cond_signal(&r->room);
++    qemu_mutex_unlock(&r->lock);
++    qemu_thread_join(&r->thread);
++    qemu_mutex_destroy(&r->lock);
++    qemu_cond_destroy(&r->room);
++    g_free(r->source); g_free(r);
++    sound.receiver = NULL;
+ }
+-
+-const char *dbfr_transport(DB2010I2c *t, unsigned off, uint64_t now,
+-                           uint32_t *value, bool *handled)
++static void receiver_start(const char *source)
+ {
+-    DB2010FmEvent e = {.kind = DBFR_EVENT_UNSUPPORTED,
+-                       .value = *value, .now = now};
+-
+-    /* Selection precedes active-peer dispatch, including read-address rejection. */
+-    if (t->fm->config.enabled && t->state.peer_step == DBI_PEER_ADDRESS_READY &&
+-        off == 0 && t->state.staged < 0 && (*value == 0x20 || *value == 0x21)) {
+-        e.kind = *value == 0x20 ? DBFR_EVENT_SELECT : DBFR_EVENT_READ_ADDRESS;
+-    } else if (!t->fm->state.active) {
+-        *handled = false;
+-        return NULL;
+-    } else if (off == 0 && t->state.staged < 0) {
+-        e.kind = DBFR_EVENT_STAGE;
+-    } else if (off == 2 && *value == 0x80 && t->state.staged >= 0) {
+-        e.kind = DBFR_EVENT_TRANSMIT;
+-    } else if (off == 2 && *value == 0x90 && t->state.staged < 0) {
+-        e.kind = DBFR_EVENT_STOP;
++    Receiver *r = sound.receiver = g_new0(Receiver, 1);
++    r->source = g_strdup(source);
++    r->fd = -1;
++    qemu_mutex_init(&r->lock);
++    qemu_cond_init(&r->room);
++    qemu_thread_create(&r->thread, "fm-radio", receive, r, QEMU_THREAD_JOINABLE);
++}
++/* The amplifier of the PMIC: register C3 holds the attenuation of both channels. The firmware takes
++ * one step for every volume bar, 7 for the loudest; 3 dB for a step is an assumption. */
++static int volume(unsigned shift)
++{
++    static const uint16_t gains[] = {1024, 725, 513, 363, 257, 182, 129, 91, 0};
++    const DB2010PmicRuntime *p = &sound.pmic->state;
++    int step = p->last_known[0xc3] ? p->last_value[0xc3] >> shift & 15 : 7;
++    return gains[MAX(step - 7, 0)];
++}
++static void sound_tick(void *opaque)
++{
++    int64_t now = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
++    unsigned khz = dbfr_listening_khz(sound.radio);
++    const Station *station = khz ? station_at(khz) : NULL;
++    if (sound.receiver && (!station || strcmp(sound.receiver->source, station->source))) { receiver_stop(); }
++    if (station && !sound.receiver) { receiver_start(station->source); }
++    Receiver *r = sound.receiver;
++    /* Late ticks are repaid, a long stall is not. */
++    if (!r || now - sound.next_ms > 200) { sound.next_ms = now; }
++    while (r && sound.next_ms <= now) {
++        int16_t pcm[PACKET_FRAMES * 2];
++        bool full = false;
++        sound.next_ms += PACKET_MS;
++        qemu_mutex_lock(&r->lock);
++        if (r->count >= READY_FRAMES) { r->playing = true; }
++        if (r->count < PACKET_FRAMES) { r->playing = false; }
++        if (r->playing) {
++            int gain[] = {volume(4), volume(0)};
++            for (unsigned i = 0; i < PACKET_FRAMES * 2; i++) {
++                pcm[i] = r->ring[(r->head * 2 + i) % (RING_FRAMES * 2)] * gain[i & 1] / 1024;
++            }
++            r->head = (r->head + PACKET_FRAMES) % RING_FRAMES;
++            r->count -= PACKET_FRAMES;
++            full = true;
++            qemu_cond_signal(&r->room);
++        }
++        qemu_mutex_unlock(&r->lock);
++        if (full) { db2010_audio_output_play(sound.output, pcm, PACKET_FRAMES); }
+     }
+-    *handled = true;
+-    return dbfr_dispatch(t->fm, t, &e);
++    timer_mod(sound.timer, now + (r ? PACKET_MS / 2 : 100));
++}
++void dbfr_connect(DB2010FmRadio *f, void (*intx)(void *, bool), void *opaque)
++{
++    f->intx = intx;
++    f->intx_opaque = opaque;
++    f->tuning = timer_new_ns(QEMU_CLOCK_VIRTUAL, tuned, f);
++}
++void dbfr_sound_start(const DB2010FmRadio *radio, const DB2010Pmic *pmic, struct DB2010AudioOutput *output)
++{
++    sound.radio = radio;
++    sound.pmic = pmic;
++    sound.output = output;
++    sound.timer = timer_new_ms(QEMU_CLOCK_REALTIME, sound_tick, NULL);
++    timer_mod(sound.timer, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + 100);
+ }
+diff --git a/hw/arm/db2010-fm-radio.h b/hw/arm/db2010-fm-radio.h
+index ceb5bf7..c7e391b 100644
+--- a/hw/arm/db2010-fm-radio.h
++++ b/hw/arm/db2010-fm-radio.h
+@@ -1,10 +1,13 @@
+-/* Declared FM-radio transmit frames; no tuner, read data or RF simulation. */
++/* TEA5764 FM tuner. SPDX-License-Identifier: GPL-2.0-or-later */
+ #ifndef HW_ARM_DB2010_FM_RADIO_H
+ #define HW_ARM_DB2010_FM_RADIO_H
+ #include <stdbool.h>
+ #include <stdint.h>
++#include "db2010-pmic.h"
+ #define DBFR_MAX_FRAMES 16
+ #define DBFR_MAX_BYTES 32
++#define DBFR_REGISTERS 14
++struct DB2010AudioOutput;
+ typedef struct DB2010FmRadioConfig {
+     bool enabled;
+     unsigned count;
+@@ -13,7 +16,8 @@ typedef struct DB2010FmRadioConfig {
+ } DB2010FmRadioConfig;
+ typedef enum DB2010FmRadioPhase {
+     DBFR_IDLE = 0,
+-    DBFR_SELECTED = 1,
++    DBFR_WRITING = 1,
++    DBFR_READING = 2,
+ } DB2010FmRadioPhase;
+ typedef struct DB2010FmRadioRuntime {
+     DB2010FmRadioPhase active; /* Existing snapshot exports this as a boolean. */
+@@ -23,17 +27,22 @@ typedef struct DB2010FmRadioRuntime {
+     uint8_t latest[DBFR_MAX_BYTES];
+     uint64_t frames;
+     uint64_t bytes;
++    bool rds; /* addressed through 22/23 */
++    uint16_t regs[DBFR_REGISTERS];
++    uint8_t result; /* flags to raise when the tuning ends */
+ } DB2010FmRadioRuntime;
+ typedef struct DB2010FmRadio {
+     DB2010FmRadioConfig config;
+     DB2010FmRadioRuntime state;
++    void (*intx)(void *opaque, bool low); /* NULL in the copy used for a dry run */
++    void *intx_opaque;
++    struct QEMUTimer *tuning;
+ } DB2010FmRadio;
+ 
+-bool dbfr_byte_known(const DB2010FmRadio *f, uint8_t value);
+-
+-bool dbfr_frame_known(const DB2010FmRadio *f);
+-
++void dbfr_connect(DB2010FmRadio *f, void (*intx)(void *opaque, bool low), void *opaque);
+ void dbfr_complete(DB2010FmRadio *f);
+-
+-void dbfr_reset(DB2010FmRadio *d);
++void dbfr_reset(DB2010FmRadio *f);
++/* The frequency heard now, 0 when the tuner is off or muted. */
++unsigned dbfr_listening_khz(const DB2010FmRadio *f);
++void dbfr_sound_start(const DB2010FmRadio *radio, const DB2010Pmic *pmic, struct DB2010AudioOutput *output);
+ #endif
+diff --git a/hw/arm/db2010-i2c.c b/hw/arm/db2010-i2c.c
+index 54daa90..a0c747e 100644
+--- a/hw/arm/db2010-i2c.c
++++ b/hw/arm/db2010-i2c.c
+@@ -502,7 +502,7 @@ const char *dbi_bus_access(void *opaque, DB2010Access *a)
+     DB2010I2c *i2c = opaque, preview = *i2c;
+     DB2010Pmic pmic = *i2c->pmic;
+     DB2010FmRadio fm = *i2c->fm;
+-    preview.pmic = &pmic; preview.fm = &fm;
++    preview.pmic = &pmic; preview.fm = &fm; fm.intx = NULL;
+     return dbi_access(a->commit ? i2c : &preview, a->address, a->size,
+                       a->now, a->write, &a->value);
+ }
 diff --git a/hw/arm/db2010-internal.h b/hw/arm/db2010-internal.h
-index 909cf53964..53699d6b8e 100644
+index 909cf53..53699d6 100644
 --- a/hw/arm/db2010-internal.h
 +++ b/hw/arm/db2010-internal.h
 @@ -53,7 +53,7 @@ typedef struct DB2010Region {
@@ -1365,7 +2055,7 @@ index 909cf53964..53699d6b8e 100644
                            unsigned size);
  void guard_instruction(void *opaque, CPUARMState *env, uint32_t pc,
 diff --git a/hw/arm/db2010-keypad.c b/hw/arm/db2010-keypad.c
-index 4a08e5e9c1..fb30d1351a 100644
+index 4a08e5e..fb30d13 100644
 --- a/hw/arm/db2010-keypad.c
 +++ b/hw/arm/db2010-keypad.c
 @@ -33,14 +33,34 @@ static const Contact contacts[] = {
@@ -1419,7 +2109,7 @@ index 4a08e5e9c1..fb30d1351a 100644
              }
              if (a->commit) {
 diff --git a/hw/arm/db2010-keypad.h b/hw/arm/db2010-keypad.h
-index 4fc45e21af..e44e10c18f 100644
+index 4fc45e2..e44e10c 100644
 --- a/hw/arm/db2010-keypad.h
 +++ b/hw/arm/db2010-keypad.h
 @@ -13,6 +13,7 @@ typedef struct DB2010Keypad {
@@ -1431,7 +2121,7 @@ index 4fc45e21af..e44e10c18f 100644
  } DB2010Keypad;
  const DB2010RegMap *dbkey_map(void);
 diff --git a/hw/arm/db2010-memory-contracts.c b/hw/arm/db2010-memory-contracts.c
-index ae1a8f6454..4c79aac82f 100644
+index ae1a8f6..4c79aac 100644
 --- a/hw/arm/db2010-memory-contracts.c
 +++ b/hw/arm/db2010-memory-contracts.c
 @@ -137,7 +137,7 @@ static const char *nor_write_action(void *opaque, const DB2010DecodedAccess *d,
@@ -1478,7 +2168,7 @@ index ae1a8f6454..4c79aac82f 100644
      /* Preserve custom range/width fault priority and read fault addresses for
       * rejected window shapes. No successful native shape may bypass the map. */
 diff --git a/hw/arm/db2010-memory.c b/hw/arm/db2010-memory.c
-index 59d6bebef4..06b73119d7 100644
+index 59d6beb..06b7311 100644
 --- a/hw/arm/db2010-memory.c
 +++ b/hw/arm/db2010-memory.c
 @@ -65,6 +65,18 @@ const char *generate_section_table(DB2010MachineState *s, uint32_t *table,
@@ -1533,7 +2223,7 @@ index 59d6bebef4..06b73119d7 100644
      }
 diff --git a/hw/arm/db2010-mstick.c b/hw/arm/db2010-mstick.c
 new file mode 100644
-index 0000000000..5ad83ca84f
+index 0000000..5ad83ca
 --- /dev/null
 +++ b/hw/arm/db2010-mstick.c
 @@ -0,0 +1,263 @@
@@ -1802,7 +2492,7 @@ index 0000000000..5ad83ca84f
 +}
 diff --git a/hw/arm/db2010-mstick.h b/hw/arm/db2010-mstick.h
 new file mode 100644
-index 0000000000..c7f515a767
+index 0000000..c7f515a
 --- /dev/null
 +++ b/hw/arm/db2010-mstick.h
 @@ -0,0 +1,32 @@
@@ -1839,7 +2529,7 @@ index 0000000000..c7f515a767
 +const char *dbms_access(void *opaque, DB2010Access *a);
 +#endif
 diff --git a/hw/arm/db2010-nor.c b/hw/arm/db2010-nor.c
-index 9501b2dcaa..cd021ee54b 100644
+index 9501b2d..cd021ee 100644
 --- a/hw/arm/db2010-nor.c
 +++ b/hw/arm/db2010-nor.c
 @@ -11,7 +11,7 @@
@@ -2090,7 +2780,7 @@ index 9501b2dcaa..cd021ee54b 100644
      qdict_put_int(result,"rcr",n->rcr);
      qdict_put_int(result,"commands",n->commands); qdict_put_int(result,"operations",n->operations);
 diff --git a/hw/arm/db2010-nor.h b/hw/arm/db2010-nor.h
-index 3e1e51f3c2..3a93460e8e 100644
+index 3e1e51f..3a93460 100644
 --- a/hw/arm/db2010-nor.h
 +++ b/hw/arm/db2010-nor.h
 @@ -4,6 +4,7 @@
@@ -2136,7 +2826,7 @@ index 3e1e51f3c2..3a93460e8e 100644
  const char *db2010_nor_read(DB2010Nor *n, uint32_t address, unsigned size,
                             uint32_t *value, uint32_t *fault_address);
 diff --git a/hw/arm/db2010-observe.c b/hw/arm/db2010-observe.c
-index 92c6a4bc69..43fbab33e9 100644
+index 92c6a4b..3856dd6 100644
 --- a/hw/arm/db2010-observe.c
 +++ b/hw/arm/db2010-observe.c
 @@ -1,4 +1,5 @@
@@ -2202,7 +2892,7 @@ index 92c6a4bc69..43fbab33e9 100644
          qdict_put_int(slot, "detect_port", 4);
          qdict_put_int(slot, "detect_mask", 4);
          qdict_put_bool(slot, "direction_sensitive", true);
-@@ -254,6 +276,16 @@ typedef struct DB2010DisplayObservation {
+@@ -254,6 +276,29 @@ typedef struct DB2010DisplayObservation {
      QDict *panel;
  } DB2010DisplayObservation;
  
@@ -2216,10 +2906,23 @@ index 92c6a4bc69..43fbab33e9 100644
 +        text->str[at + i * 2 + 1] = digits[bytes[i] & 15];
 +    }
 +}
++/* While the firmware is still filling a window, show the last finished picture.
++ * A fill that stands still for 200 ms is all there is: show it as it is. */
++static const uint8_t *settled_pixels(const DB2010Panel *panel)
++{
++    static uint16_t cursor;
++    static unsigned frames;
++    static int64_t since;
++    int64_t now = g_get_monotonic_time();
++    if (panel->cursor != cursor || panel->w810_frames != frames) {
++        cursor = panel->cursor; frames = panel->w810_frames; since = now;
++    }
++    return panel->w810_partial && now - since < 200000 ? panel->shown : panel->pixels;
++}
  static void collect_display(CPUState *cpu, run_on_cpu_data data)
  {
      DB2010DisplayObservation *observation = data.host_ptr;
-@@ -266,19 +298,23 @@ static void collect_display(CPUState *cpu, run_on_cpu_data data)
+@@ -266,19 +311,28 @@ static void collect_display(CPUState *cpu, run_on_cpu_data data)
      if (!frame && display->display_completed &&
          display->display_pixels->len == DBPANEL_PIXELS * 2) {
          single = g_string_sized_new(DBPANEL_PIXELS * 4);
@@ -2235,9 +2938,14 @@ index 92c6a4bc69..43fbab33e9 100644
 +    if (display->panel->w810 && display->panel->known_pixels == DBPANEL_PIXELS) {
 +        if (single) { g_string_free(g_steal_pointer(&single), true); }
 +        single = g_string_sized_new(DBPANEL_PIXELS * 4);
-+        append_hex(single, display->panel->pixels, DBPANEL_PIXELS * 2);
++        append_hex(single, settled_pixels(display->panel), DBPANEL_PIXELS * 2);
 +        pixels = single->str; known = DBPANEL_PIXELS;
 +    }
++    const DB2010PmicRuntime *power = &observation->machine->i2c->pmic->state;
++    /* The last write of a shutdown removes the voltage set by the first one at start. */
++    qdict_put_bool(panel, "power_off", power->last_known[0x41] && !power->last_value[0x41]);
++    qdict_put_bool(panel, "file_transfer", observation->machine->bank->usb_transfer);
++    qdict_put_int(panel, "radio_khz", dbfr_listening_khz(observation->machine->i2c->fm));
      qdict_put_int(panel, "width", 176);
      qdict_put_int(panel, "height", 220);
      qdict_put_str(panel, "pixel_format", "rgb565-be");
@@ -2247,7 +2955,7 @@ index 92c6a4bc69..43fbab33e9 100644
      qdict_put_int(panel, "completed", frame ? qdict_get_int(frame, "completed") : single ? display->display_completed : 0);
      qdict_put_int(panel, "started", frame ? qdict_get_int(frame, "started") : single ? display->display_started : 0);
      qdict_put_str(panel, "pixels_hex", known == DBPANEL_PIXELS ? pixels : "");
-@@ -324,6 +360,11 @@ void set_flash_byte_export(Object *obj, const char *value, Error **errp)
+@@ -324,6 +378,11 @@ void set_flash_byte_export(Object *obj, const char *value, Error **errp)
          error_setg(errp, "db2010 flash export requires a stopped VM");
          return;
      }
@@ -2260,63 +2968,91 @@ index 92c6a4bc69..43fbab33e9 100644
          error_setg(errp, "db2010 flash export requires NOR and NAND main storage");
          return;
 diff --git a/hw/arm/db2010-panel.c b/hw/arm/db2010-panel.c
-index 2eef8da159..6d71fbf221 100644
+index 2eef8da..d967eb7 100644
 --- a/hw/arm/db2010-panel.c
 +++ b/hw/arm/db2010-panel.c
-@@ -17,6 +17,51 @@ typedef struct DB2010PanelEvent {
+@@ -15,8 +15,26 @@ typedef struct DB2010PanelEvent {
+     unsigned bytes;
+ } DB2010PanelEvent;
  static const char *dbpanel_dispatch(DB2010Panel *p, const DB2010PanelEvent *e);
++void dbpanel_latch(DB2010Panel *p)
++{
++    p->w810_partial = false;
++    if (p->w810 && p->known_pixels == DBPANEL_PIXELS) { memcpy(p->shown, p->pixels, sizeof(p->shown)); }
++}
++/* Without store the pixel arrays are not touched, so a copy of the other fields is enough. */
++static const char *dbpanel_w810_packet(DB2010Panel *p, DB2010Pdi *bus, bool store);
++const char *dbpanel_check(const DB2010Panel *p, DB2010Pdi *bus)
++{
++    if (bus->config.w810_cold_latches) {
++        DB2010Panel fields;
++        memcpy(&fields, p, offsetof(DB2010Panel, pixels));
++        return dbpanel_w810_packet(&fields, bus, false);
++    }
++    g_autofree DB2010Panel *panel = g_memdup2(p, sizeof(*p));
++    return dbpanel_packet(panel, bus);
++}
  const char *dbpanel_packet(DB2010Panel *p, DB2010Pdi *bus)
  {
-+    if (bus->config.w810_cold_latches) {
-+        /* W810 native startup sets origin 15 00 00, end 75 AF DB and
-+         * RAM write 5C, then loops 88 * 220 four-byte stores. Interpret
-+         * each two native bytes as one RGB565 pixel; no cold pixels. */
-+        p->w810 = true;
-+        for (unsigned i=0;i<bus->state.packet_size;i++) {
-+            uint8_t byte=bus->state.packet[i];
-+            if (!bus->state.rs[i]) {
-+                if (p->w810_half_pixel) { return "w810_panel_incomplete_pixel"; }
-+                p->index=byte; p->index_known=DBPANEL_INDEX_KNOWN; p->w810_param_count=0;
-+                if (byte==0x5c) {
-+                    if (!p->w810_start_known || !p->w810_end_known ||
-+                        p->w810_start_x>p->w810_end_x || p->w810_start_y>p->w810_end_y ||
-+                        p->w810_end_x>=176 || p->w810_end_y>=220) { return "w810_panel_window_unknown"; }
-+                    p->cursor=(p->w810_start_y<<8)|p->w810_start_x; p->cursor_known=true;
-+                }
-+            } else if (!p->index_known) { return "w810_panel_data_without_command"; }
-+            else if (p->index==0x15 || p->index==0x75) {
-+                bool start=p->index==0x15;
-+                if (p->w810_param_count==0) {
-+                    if (start) { p->w810_start_x=byte; p->w810_start_known=false; }
-+                    else { p->w810_end_x=byte; p->w810_end_known=false; }
-+                } else if (p->w810_param_count==1) {
-+                    if (start) { p->w810_start_y=byte; p->w810_start_known=true; }
-+                    else { p->w810_end_y=byte; p->w810_end_known=true; }
-+                } else { return "w810_panel_window_parameters_unmodeled"; }
-+                p->w810_param_count++;
-+            } else if (p->index==0x5c) {
-+                if (!p->cursor_known) { return "w810_panel_cursor_unknown"; }
-+                if (!p->w810_half_pixel) { p->w810_hi=byte; p->w810_half_pixel=true; continue; }
-+                unsigned x=p->cursor&255, y=p->cursor>>8, offset=y*176+x;
-+                if (x>=176 || y>=220) { return "w810_panel_cursor_unmodeled"; }
-+                p->pixels[2*offset]=p->w810_hi; p->pixels[2*offset+1]=byte;
-+                if (!p->pixel_known[offset]) { p->pixel_known[offset]=1; p->known_pixels++; }
-+                p->w810_half_pixel=false;
-+                if (++x>p->w810_end_x) { x=p->w810_start_x;
-+                    if (++y>p->w810_end_y) { y=p->w810_start_y; p->w810_frames++; }
-+                }
-+                p->cursor=(y<<8)|x;
-+            }
-+            /* Other initialization parameters are captured by the PDI transport.
-+             * No response or side effect is invented for unknown commands. */
-+        }
-+        return NULL;
-+    }
++    if (bus->config.w810_cold_latches) { return dbpanel_w810_packet(p, bus, true); }
      if (bus->state.packet_size % 2) { return "display_panel_packet_unmodeled"; }
      for (unsigned i = 0; i < bus->state.packet_size; i += 2) {
          if (bus->state.rs[i] != bus->state.rs[i + 1]) { return "display_panel_packet_unmodeled"; }
-@@ -30,6 +75,10 @@ const char *dbpanel_packet(DB2010Panel *p, DB2010Pdi *bus)
+@@ -28,8 +46,63 @@ const char *dbpanel_packet(DB2010Panel *p, DB2010Pdi *bus)
+     return NULL;
+ }
  
++static const char *dbpanel_w810_packet(DB2010Panel *p, DB2010Pdi *bus, bool store)
++{
++    /* W810 native startup sets origin 15 00 00, end 75 AF DB and
++     * RAM write 5C, then loops 88 * 220 four-byte stores. Interpret
++     * each two native bytes as one RGB565 pixel; no cold pixels. */
++    p->w810 = true;
++    for (unsigned i=0;i<bus->state.packet_size;i++) {
++        uint8_t byte=bus->state.packet[i];
++        if (!bus->state.rs[i]) {
++            if (p->w810_half_pixel) { return "w810_panel_incomplete_pixel"; }
++            p->index=byte; p->index_known=DBPANEL_INDEX_KNOWN; p->w810_param_count=0;
++            if (byte==0x5c) {
++                if (!p->w810_start_known || !p->w810_end_known ||
++                    p->w810_start_x>p->w810_end_x || p->w810_start_y>p->w810_end_y ||
++                    p->w810_end_x>=176 || p->w810_end_y>=220) { return "w810_panel_window_unknown"; }
++                if (store && p->w810_partial) { dbpanel_latch(p); } /* the last window was left unfinished */
++                p->cursor=(p->w810_start_y<<8)|p->w810_start_x; p->cursor_known=true;
++            }
++        } else if (!p->index_known) { return "w810_panel_data_without_command"; }
++        else if (p->index==0x15 || p->index==0x75) {
++            bool start=p->index==0x15;
++            if (p->w810_param_count==0) {
++                if (start) { p->w810_start_x=byte; p->w810_start_known=false; }
++                else { p->w810_end_x=byte; p->w810_end_known=false; }
++            } else if (p->w810_param_count==1) {
++                if (start) { p->w810_start_y=byte; p->w810_start_known=true; }
++                else { p->w810_end_y=byte; p->w810_end_known=true; }
++            } else { return "w810_panel_window_parameters_unmodeled"; }
++            p->w810_param_count++;
++        } else if (p->index==0x5c) {
++            if (!p->cursor_known) { return "w810_panel_cursor_unknown"; }
++            if (!p->w810_half_pixel) { p->w810_hi=byte; p->w810_half_pixel=true; continue; }
++            unsigned x=p->cursor&255, y=p->cursor>>8, offset=y*176+x;
++            if (x>=176 || y>=220) { return "w810_panel_cursor_unmodeled"; }
++            if (store) {
++                p->pixels[2*offset]=p->w810_hi; p->pixels[2*offset+1]=byte;
++                if (!p->pixel_known[offset]) { p->pixel_known[offset]=1; p->known_pixels++; }
++            }
++            p->w810_partial=true;
++            p->w810_half_pixel=false;
++            if (++x>p->w810_end_x) { x=p->w810_start_x;
++                if (++y>p->w810_end_y) { y=p->w810_start_y; p->w810_frames++; if (store) { dbpanel_latch(p); } }
++            }
++            p->cursor=(y<<8)|x;
++        }
++        /* Other initialization parameters are captured by the PDI transport.
++         * No response or side effect is invented for unknown commands. */
++    }
++    return NULL;
++}
++
  static const char *dbpanel_validate_dma(DB2010Panel *p, unsigned bytes)
  {
 +    if (p->w810) {
@@ -2326,34 +3062,51 @@ index 2eef8da159..6d71fbf221 100644
      /* Only the selected native profile is supported. Other entry modes,
       * windows and pixel depths need separate evidence before accepting DMA. */
      if (!p->known[3] || !p->known[0x44] || !p->known[0x45] ||
-@@ -54,7 +103,9 @@ static void dbpanel_stream_pixels(DB2010Panel *p, const uint8_t *data, unsigned
+@@ -54,7 +127,10 @@ static void dbpanel_stream_pixels(DB2010Panel *p, const uint8_t *data, unsigned
          unsigned x = p->cursor & 255, y = p->cursor >> 8, offset = y * 176 + x;
          memcpy(p->pixels + offset * 2, data + i, 2);
          if (!p->pixel_known[offset]) { p->pixel_known[offset] = 1; p->known_pixels++; }
 -        if (++x == 176) { x = 0; if (++y == 220) { y = 0; } }
 +        if (p->w810) {
 +            if (++x>p->w810_end_x) { x=p->w810_start_x; if (++y>p->w810_end_y) { y=p->w810_start_y; p->w810_frames++; } }
++            p->w810_partial = true;
 +        } else if (++x == 176) { x = 0; if (++y == 220) { y = 0; } }
          p->cursor = (y << 8) | x;
      }
  }
 diff --git a/hw/arm/db2010-panel.h b/hw/arm/db2010-panel.h
-index 3e12724eb7..e51bfaba01 100644
+index 3e12724..f96013e 100644
 --- a/hw/arm/db2010-panel.h
 +++ b/hw/arm/db2010-panel.h
-@@ -14,6 +14,10 @@ typedef struct DB2010Panel {
+@@ -12,12 +12,25 @@ typedef struct DB2010Panel {
+     uint16_t regs[0x46], index, cursor, started_cursor;
+     bool known[0x46], cursor_known;
      DB2010PanelIndexState index_known;
-     uint8_t pixels[DBPANEL_PIXELS * 2], pixel_known[DBPANEL_PIXELS];
+-    uint8_t pixels[DBPANEL_PIXELS * 2], pixel_known[DBPANEL_PIXELS];
      unsigned known_pixels;
 +    bool w810, w810_start_known, w810_end_known, w810_half_pixel;
 +    uint8_t w810_start_x, w810_start_y, w810_end_x, w810_end_y, w810_hi;
 +    uint8_t w810_param_count;
 +    unsigned w810_frames;
++    bool w810_partial;  /* The current window is not completely written yet. */
++    /* Keep the arrays last: dbpanel_check copies only the fields above them. */
++    uint8_t pixels[DBPANEL_PIXELS * 2], pixel_known[DBPANEL_PIXELS];
++    uint8_t shown[DBPANEL_PIXELS * 2];  /* pixels as of the last finished window. */
  } DB2010Panel;
  
  const char *dbpanel_packet(DB2010Panel *p, DB2010Pdi *bus);
+ 
++/* Reports what dbpanel_packet would, without changing the panel. */
++const char *dbpanel_check(const DB2010Panel *p, DB2010Pdi *bus);
++
++/* The picture written so far is a finished one. */
++void dbpanel_latch(DB2010Panel *p);
++
+ const char *dbpanel_dma_fault(DB2010Panel *p, unsigned bytes);
+ 
+ void dbpanel_pixels(DB2010Panel *p, const uint8_t *data, unsigned bytes);
 diff --git a/hw/arm/db2010-pdi.c b/hw/arm/db2010-pdi.c
-index bbfbc01ee0..233cc22d99 100644
+index bbfbc01..233cc22 100644
 --- a/hw/arm/db2010-pdi.c
 +++ b/hw/arm/db2010-pdi.c
 @@ -61,7 +61,28 @@ static const char *dbpdi_dma_program(DB2010Pdi *p, unsigned *packet_size, unsign
@@ -2394,7 +3147,7 @@ index bbfbc01ee0..233cc22d99 100644
 +    if (d->config.w810_cold_latches) { d->state.data_known=0x3f; d->state.mask_known=true; }
  }
 diff --git a/hw/arm/db2010-pdi.h b/hw/arm/db2010-pdi.h
-index c680d5bdda..418cf8b598 100644
+index c680d5b..418cf8b 100644
 --- a/hw/arm/db2010-pdi.h
 +++ b/hw/arm/db2010-pdi.h
 @@ -10,6 +10,7 @@ const DB2010RegMap *dbpdi_map(void);
@@ -2406,7 +3159,7 @@ index c680d5bdda..418cf8b598 100644
  typedef enum DB2010PdiDmaState { DBPDI_DMA_IDLE = 0, DBPDI_DMA_ARMED = 1 } DB2010PdiDmaState;
  typedef struct DB2010PdiRuntime {
 diff --git a/hw/arm/db2010-pmic.c b/hw/arm/db2010-pmic.c
-index 09a858569e..2619ad6ff7 100644
+index 09a8585..44afb2c 100644
 --- a/hw/arm/db2010-pmic.c
 +++ b/hw/arm/db2010-pmic.c
 @@ -33,6 +33,9 @@ void dbi_capture_write(DB2010I2c *t, uint8_t reg, uint8_t value)
@@ -2495,8 +3248,21 @@ index 09a858569e..2619ad6ff7 100644
      unsigned limit = t->pmic->config.complete_power_init ? ARRAY_SIZE(regs) : 2;
      bool followup = t->pmic->config.followup_count && t->pmic->state.power_writes >= limit &&
          t->pmic->state.register_reads >= t->pmic->config.register_read_count;
+@@ -508,11 +546,11 @@ static void dbpmic_complete(DB2010I2c *t)
+ {
+     dbi_complete_async_request(t);
+     if (t->fm->state.active && t->state.peer_step == DBI_PEER_STOP_PENDING) {
+-        dbfr_complete(t->fm);
+         t->state.status = 0xf8;
+         t->state.phase = DBI_IDLE;
+         t->state.peer_step = DBI_PEER_CONTROL_READY;
+         t->state.transactions++;
++        dbfr_complete(t->fm);
+         return;
+     }
+     bool followup = t->pmic->config.followup_count &&
 diff --git a/hw/arm/db2010-pmic.h b/hw/arm/db2010-pmic.h
-index 59271de367..42da6005fe 100644
+index 59271de..42da600 100644
 --- a/hw/arm/db2010-pmic.h
 +++ b/hw/arm/db2010-pmic.h
 @@ -6,6 +6,7 @@
@@ -2508,7 +3274,7 @@ index 59271de367..42da6005fe 100644
      bool capture_async_power;
      bool complete_power_init;
 diff --git a/hw/arm/db2010-qom-board.c b/hw/arm/db2010-qom-board.c
-index b15b5947bb..2d9c362a04 100644
+index b15b594..4aecb62 100644
 --- a/hw/arm/db2010-qom-board.c
 +++ b/hw/arm/db2010-qom-board.c
 @@ -43,7 +43,7 @@ static DB2010DeviceId owner_device(DB2010MachineState *s, DB2010Owner *owner)
@@ -2531,19 +3297,20 @@ index b15b5947bb..2d9c362a04 100644
      if (owner->access == dbfp_bus_access) {
          return owner->opaque == s->f500_port ? DBDEV_F500_PRIMARY : DBDEV_F500_AUXILIARY;
      }
-@@ -105,6 +109,10 @@ void db2010_qom_connect(DB2010MachineState *s)
+@@ -105,6 +109,11 @@ void db2010_qom_connect(DB2010MachineState *s)
      s->uart_port->bluetooth_irq = db2010_device_level_signal(s->devices[DBDEV_UART], 0);
      db2010_device_connect_irq(s->devices[DBDEV_UART], 1, timer, DBIRQ_DATA_UART);
      s->uart_port->data_irq = db2010_device_level_signal(s->devices[DBDEV_UART], 1);
 +    static DB2010IrqInput stick;
 +    stick = (DB2010IrqInput){s->timer, DBIRQ_MSTICK};
++    dbfr_connect(s->i2c->fm, db2010_bank_tuner_intx, s->bank);
 +    s->bank->mstick.irq = (DB2010Signal){&stick, dbtimer_input};
 +    dbms_connect(&s->bank->mstick);
      s->simif->rx_irq = db2010_device_signal(s->devices[DBDEV_SIMIF], 0);
      s->simif->tx_irq = db2010_device_signal(s->devices[DBDEV_SIMIF], 1);
      s->rtc->irq = db2010_device_signal(s->devices[DBDEV_RTC], 0);
 diff --git a/hw/arm/db2010-register-bank.c b/hw/arm/db2010-register-bank.c
-index 447c5d3e04..a390f89c07 100644
+index 447c5d3..fec3191 100644
 --- a/hw/arm/db2010-register-bank.c
 +++ b/hw/arm/db2010-register-bank.c
 @@ -1,6 +1,9 @@
@@ -2587,7 +3354,7 @@ index 447c5d3e04..a390f89c07 100644
      if (s->timer != NULL) {
          dbtimer_observe(s->timer, a->address, r->value);
          dbtimer_update_irq(s->timer);
-@@ -105,13 +116,55 @@ const DB2010RegMap *dbreg_map(DB2010Register *r)
+@@ -105,13 +116,77 @@ const DB2010RegMap *dbreg_map(DB2010Register *r)
      return &r->map;
  }
  
@@ -2622,8 +3389,26 @@ index 447c5d3e04..a390f89c07 100644
 +    return NULL;
 +}
 +
++/* GPIO group 0: +0 levels, +4 interrupt enable, +6 the awaited level, +8 enabled pins that have it.
++ * The firmware turns the awaited level over at every interrupt and reports only the first of two. */
++#define TUNER_PIN 0x10
++static bool tuner_status(DB2010RegisterBank *s)
++{
++    DB2010Register *enable = dbreg_find(s, 0xf9000004), *awaited = dbreg_find(s, 0xf9000006);
++    return enable && awaited && (enable->value & TUNER_PIN) && !(awaited->value & TUNER_PIN) == s->tuner_low;
++}
++void db2010_bank_tuner_intx(void *bank, bool low)
++{
++    DB2010RegisterBank *s = bank;
++    s->tuner_low = low;
++    if (s->timer) { dbtimer_set_line(s->timer, DBIRQ_GPIO, tuner_status(s)); }
++}
  const char *db2010_bank_access(void *opaque, DB2010Access *a)
  {
++    DB2010RegisterBank *bank = opaque;
++    if (a->address == 0xf9000008 && !a->write) { a->value = tuner_status(bank) ? TUNER_PIN : 0; return NULL; }
++    /* Written only when the phone enters the file transfer mode. */
++    if (a->address == 0xf9010014 && a->write && a->commit) { bank->usb_transfer = a->value & 1; }
      DB2010Register *r = dbreg_find(opaque, a->address);
 -    if (!r) { return "device_register_access_unmodeled"; }
 +    if (getenv("W810_TRACE") && a->address >= 0xf9050000 && a->address <= 0xf90500ff) {
@@ -2637,6 +3422,10 @@ index 447c5d3e04..a390f89c07 100644
      DB2010DecodedAccess d;
      const char *fault = db2010_reg_decode(dbreg_map(r), a, &d);
      if (!fault) { fault = db2010_reg_execute(opaque, &d, a); }
++    if (a->commit && a->write && (a->address == 0xf9000004 || a->address == 0xf9000006)) {
++        db2010_bank_tuner_intx(bank, bank->tuner_low);
++    }
++    if (!a->write && a->address == 0xf9000000) { a->value = (a->value & ~TUNER_PIN) | (bank->tuner_low ? 0 : TUNER_PIN); }
 +    if (getenv("W810_TRACE") && a->address >= 0xf9050000 && a->address <= 0xf9050064) {
 +        error_report("W810_BANK_RET addr=%#x val=%#x fault=%s", (unsigned)a->address,
 +                     (unsigned)a->value, fault ? fault : "ok");
@@ -2645,7 +3434,7 @@ index 447c5d3e04..a390f89c07 100644
  }
  
 diff --git a/hw/arm/db2010-research.c b/hw/arm/db2010-research.c
-index 06e0553594..7a20be661f 100644
+index 06e0553..7a20be6 100644
 --- a/hw/arm/db2010-research.c
 +++ b/hw/arm/db2010-research.c
 @@ -100,11 +100,249 @@ void timer_wfi(void *opaque, CPUARMState *env, unsigned size)
@@ -2908,7 +3697,7 @@ index 06e0553594..7a20be661f 100644
              if (s->nor->part[(pc + i - 0x44000000) / 0x200000].mode != DBNOR_ARRAY) {
                  db2010_stop(s, "nor_fetch_not_array", pc, size);
 diff --git a/hw/arm/db2010-reset.c b/hw/arm/db2010-reset.c
-index de188da5a2..bb762e0081 100644
+index de188da..bb762e0 100644
 --- a/hw/arm/db2010-reset.c
 +++ b/hw/arm/db2010-reset.c
 @@ -15,10 +15,14 @@ void db2010_reset(void *opaque)
@@ -2927,7 +3716,7 @@ index de188da5a2..bb762e0081 100644
          if (r->initial) {
              memcpy(data, r->initial, r->size);
 diff --git a/hw/arm/db2010-rom.c b/hw/arm/db2010-rom.c
-index 8402ce4e7a..58765d0939 100644
+index 8402ce4..58765d0 100644
 --- a/hw/arm/db2010-rom.c
 +++ b/hw/arm/db2010-rom.c
 @@ -15,7 +15,16 @@ void synthetic_hash_api(DB2010MachineState *s, CPUARMState *env, uint32_t pc,
@@ -3137,7 +3926,7 @@ index 8402ce4e7a..58765d0939 100644
 +    }
 +}
 diff --git a/hw/arm/db2010-rtc.c b/hw/arm/db2010-rtc.c
-index f0e55cbfa0..8af558f12a 100644
+index f0e55cb..8af558f 100644
 --- a/hw/arm/db2010-rtc.c
 +++ b/hw/arm/db2010-rtc.c
 @@ -1,5 +1,7 @@
@@ -3183,7 +3972,7 @@ index f0e55cbfa0..8af558f12a 100644
  #undef RTC_WORD
      static DB2010RegMap map;
 diff --git a/hw/arm/db2010-sim-card.c b/hw/arm/db2010-sim-card.c
-index e702cb2cbf..7a29df1ac6 100644
+index e702cb2..7a29df1 100644
 --- a/hw/arm/db2010-sim-card.c
 +++ b/hw/arm/db2010-sim-card.c
 @@ -44,7 +44,7 @@ void dbsim_card_init(DB2010SimCard *c)
@@ -3196,7 +3985,7 @@ index e702cb2cbf..7a29df1ac6 100644
      memcpy(c->files[5].data,imsi,sizeof(imsi));
      c->files[6].data[0]=0xff; c->files[7].data[0]=2;
 diff --git a/hw/arm/db2010-simif.c b/hw/arm/db2010-simif.c
-index d67144df17..293fb73cd4 100644
+index d67144d..293fb73 100644
 --- a/hw/arm/db2010-simif.c
 +++ b/hw/arm/db2010-simif.c
 @@ -21,9 +21,12 @@ void dbsim_reset(DB2010Simif *s)
@@ -3247,7 +4036,7 @@ index d67144df17..293fb73cd4 100644
      qdict_put_bool(out,"active",s->active); qdict_put_int(out,"activations",s->activations);
      qdict_put_bool(out,"rx_ready",s->rx_ready); qdict_put_bool(out,"tx_ready",s->tx_ready);
 diff --git a/hw/arm/db2010-simif.h b/hw/arm/db2010-simif.h
-index f3ca8ce1e8..79b877fbb8 100644
+index f3ca8ce..79b877f 100644
 --- a/hw/arm/db2010-simif.h
 +++ b/hw/arm/db2010-simif.h
 @@ -13,6 +13,7 @@ typedef struct DB2010SimEvent {
@@ -3259,7 +4048,7 @@ index f3ca8ce1e8..79b877fbb8 100644
      uint8_t regs[8];
      bool active, rx_ready, tx_ready, tx_event, setup_known;
 diff --git a/hw/arm/db2010-simple.c b/hw/arm/db2010-simple.c
-index 231a137618..42d0747feb 100644
+index 231a137..42d0747 100644
 --- a/hw/arm/db2010-simple.c
 +++ b/hw/arm/db2010-simple.c
 @@ -1,5 +1,7 @@
@@ -3402,7 +4191,7 @@ index 231a137618..42d0747feb 100644
                      .maximum = 255, .fault = "uart_access_unmodeled"}}),
          DB_REG(0x2c, .alignment = 2,
 diff --git a/hw/arm/db2010-time.c b/hw/arm/db2010-time.c
-index f9bb57e69e..5a9f17aefd 100644
+index f9bb57e..5a9f17a 100644
 --- a/hw/arm/db2010-time.c
 +++ b/hw/arm/db2010-time.c
 @@ -38,7 +38,10 @@ static int64_t display_due(void *opaque)
@@ -3418,10 +4207,10 @@ index f9bb57e69e..5a9f17aefd 100644
          due = due < 0 ? d->pdi.state.busy_until : MIN(due, d->pdi.state.busy_until);
      }
 diff --git a/hw/arm/db2010-timer.c b/hw/arm/db2010-timer.c
-index 671b49eae2..4b2dbbbc6c 100644
+index 671b49e..e1f4f53 100644
 --- a/hw/arm/db2010-timer.c
 +++ b/hw/arm/db2010-timer.c
-@@ -87,15 +87,28 @@ static bool bluetooth_routed(const DB2010Timer *t)
+@@ -87,15 +87,35 @@ static bool bluetooth_routed(const DB2010Timer *t)
          t->state.masks_known[0] && t->state.masks_known[1] &&
          !(t->state.masks[0] & (1u << 28)) && !(t->state.masks[1] & (1u << 19));
  }
@@ -3431,6 +4220,13 @@ index 671b49eae2..4b2dbbbc6c 100644
 +    return t->state.mstick_pending && !t->state.selected &&
 +        t->state.masks_known[0] && t->state.masks_known[2] &&
 +        !(t->state.masks[0] & (1u << 30)) && !(t->state.masks[2] & (1u << 16));
++}
++/* W810 GPIO group 0 (f9000000, status f9000008): OSE141 = tertiary5 / cascade30, level. */
++static bool gpio_routed(const DB2010Timer *t)
++{
++    return t->state.gpio_pending && !t->state.selected &&
++        t->state.masks_known[0] && t->state.masks_known[2] &&
++        !(t->state.masks[0] & (1u << 30)) && !(t->state.masks[2] & (1u << 5));
 +}
  static bool data_uart_routed(const DB2010Timer *t)
  {
@@ -3447,11 +4243,11 @@ index 671b49eae2..4b2dbbbc6c 100644
  bool dbirq_any_routed(const DB2010Timer *t)
  {
 -    return dbirq_keypad_routed(t) || dbtimer_routed(t) || paired_timer_routed(t) || dbirq_i2c_routed(t) || dbirq_pdi_routed(t) || dbirq_dma_routed(t) || dbirq_dsp_routed(t) ||
-+    return edsp_routed(t) || mstick_routed(t) || dbirq_keypad_routed(t) || dbtimer_routed(t) || paired_timer_routed(t) || dbirq_i2c_routed(t) || dbirq_pdi_routed(t) || dbirq_dma_routed(t) || dbirq_dsp_routed(t) ||
++    return edsp_routed(t) || mstick_routed(t) || gpio_routed(t) || dbirq_keypad_routed(t) || dbtimer_routed(t) || paired_timer_routed(t) || dbirq_i2c_routed(t) || dbirq_pdi_routed(t) || dbirq_dma_routed(t) || dbirq_dsp_routed(t) ||
          dbirq_rtc_routed(t) || sim_rx_routed(t) || sim_tx_routed(t) || bluetooth_routed(t) || data_uart_routed(t);
  }
  
-@@ -175,6 +188,22 @@ static const char *timer_action(void *opaque, const DB2010DecodedAccess *d, DB20
+@@ -175,6 +195,22 @@ static const char *timer_action(void *opaque, const DB2010DecodedAccess *d, DB20
          } else if (d->id == DBT_PAIRED_LOAD) {
              t->state.paired_load = *value;
              t->state.paired_load_known = true;
@@ -3474,11 +4270,12 @@ index 671b49eae2..4b2dbbbc6c 100644
          } else {
              return "timer_irq_register_write_unmodeled";
          }
-@@ -205,14 +234,16 @@ static const char *timer_action(void *opaque, const DB2010DecodedAccess *d, DB20
+@@ -205,14 +241,17 @@ static const char *timer_action(void *opaque, const DB2010DecodedAccess *d, DB20
              if (t->config.simif_route && t->state.sim_tx_pending && t->state.masks_known[1] && !(t->state.masks[1] & (1u<<6))) { *value |= 1u<<28; }
              if (t->config.data_uart_route && t->state.data_uart_pending && t->state.masks_known[1] && !(t->state.masks[1] & (1u << 16))) { *value |= 1u << 28; }
              if (t->config.bluetooth_route && t->state.bluetooth_pending && t->state.masks_known[1] && !(t->state.masks[1] & (1u << 19))) { *value |= 1u << 28; }
 +            if (t->state.mstick_pending && t->state.masks_known[2] && !(t->state.masks[2] & (1u << 16))) { *value |= 1u << 30; }
++            if (t->state.gpio_pending && t->state.masks_known[2] && !(t->state.masks[2] & (1u << 5))) { *value |= 1u << 30; }
              if (t->config.dsp_route && t->state.dsp_pending) { *value |= 1u << 9; }
 +            if (t->state.edsp_pending) { *value |= 1u << 25; }
              break;
@@ -3488,11 +4285,11 @@ index 671b49eae2..4b2dbbbc6c 100644
          case DBT_TERTIARY_PENDING:
              if (!t->config.i2c_route && !t->config.display_route && !t->config.keypad_route) { return "timer_irq_register_unmodeled"; }
 -            *value = (t->state.keypad_pending ? 1 : 0) | (t->state.i2c_pending ? (1u << 10) : 0) | (t->state.dma_pending ? (1u << 17) : 0); break;
-+            *value = (t->state.keypad_pending ? 1 : 0) | (t->state.mstick_pending ? (1u << 16) : 0) | (t->state.i2c_pending ? (1u << 10) : 0) | (t->state.dma_pending ? (1u << 17) : 0); break;
++            *value = (t->state.keypad_pending ? 1 : 0) | (t->state.mstick_pending ? (1u << 16) : 0) | (t->state.gpio_pending ? (1u << 5) : 0) | (t->state.i2c_pending ? (1u << 10) : 0) | (t->state.dma_pending ? (1u << 17) : 0); break;
          case DBT_TERTIARY_SELECT:
              return dbtimer_dispatch(t, &(DB2010TimerEvent){.kind = DBIRQ_READ_SELECTION, .address = d->rule->offset, .value = value});
          default: return "timer_irq_register_unmodeled";
-@@ -237,10 +268,10 @@ const DB2010RegMap *dbtimer_map(void)
+@@ -237,10 +276,10 @@ const DB2010RegMap *dbtimer_map(void)
              .write = {.kind = DB_ACTION_REJECT, .widths = DB_WIDTH32, .fault = "timer_irq_register_write_unmodeled"}),
          DB_REG(0xfb020100, .id = DBT_PRIMARY_PENDING, .alignment = 4, .backing_width = 4,
              .read = {.kind = DB_ACTION_CALLBACK, .widths = DB_WIDTH32, .callback = timer_action},
@@ -3505,7 +4302,7 @@ index 671b49eae2..4b2dbbbc6c 100644
          DB_REG(0xfb020110, .id = DBT_PRIMARY_SELECT, .alignment = 4, .backing_width = 4,
              .read = {.kind = DB_ACTION_CALLBACK, .widths = DB_WIDTH32, .callback = timer_action},
              .write = {.kind = DB_ACTION_REJECT, .widths = DB_WIDTH32, .fault = "timer_irq_register_write_unmodeled"}),
-@@ -249,7 +280,7 @@ const DB2010RegMap *dbtimer_map(void)
+@@ -249,7 +288,7 @@ const DB2010RegMap *dbtimer_map(void)
              .write = {.kind = DB_ACTION_REJECT, .widths = DB_WIDTH32, .fault = "timer_irq_register_write_unmodeled"}),
          DB_REG(0xfb020300, .id = DBT_TERTIARY_PENDING, .alignment = 4, .backing_width = 4,
              .read = {.kind = DB_ACTION_CALLBACK, .widths = DB_WIDTH32, .callback = timer_action},
@@ -3514,7 +4311,7 @@ index 671b49eae2..4b2dbbbc6c 100644
          DB_REG(0xfb020310, .id = DBT_TERTIARY_SELECT, .alignment = 4, .backing_width = 4,
              .read = {.kind = DB_ACTION_CALLBACK, .widths = DB_WIDTH32, .callback = timer_action},
              .write = {.kind = DB_ACTION_REJECT, .widths = DB_WIDTH32, .fault = "timer_irq_register_write_unmodeled"}),
-@@ -286,21 +317,23 @@ static const char *dbtimer_ack_selected(DB2010Timer *t, const DB2010TimerEvent *
+@@ -286,21 +325,24 @@ static const char *dbtimer_ack_selected(DB2010Timer *t, const DB2010TimerEvent *
      if (value != 1) {
          return "irq_ack_value_unmodeled";
      }
@@ -3522,10 +4319,10 @@ index 671b49eae2..4b2dbbbc6c 100644
 +    if ((t->state.dsp_selected || t->state.edsp_selected || t->state.sim_rx_selected) && address != 0xfb020118) { return "irq_ack_wrong_bank"; }
      if (address != 0xfb020118) {
 -        if (address != ((t->state.i2c_selected || t->state.dma_selected || t->state.keypad_selected) ? 0xfb020318 : 0xfb020218)) { return "irq_ack_wrong_bank"; }
-+        if (address != ((t->state.i2c_selected || t->state.dma_selected || t->state.keypad_selected || t->state.mstick_selected) ? 0xfb020318 : 0xfb020218)) { return "irq_ack_wrong_bank"; }
++        if (address != ((t->state.i2c_selected || t->state.dma_selected || t->state.keypad_selected || t->state.mstick_selected || t->state.gpio_selected) ? 0xfb020318 : 0xfb020218)) { return "irq_ack_wrong_bank"; }
          if (t->state.paired_selected) { t->state.paired_pending = false; }
 -        else if (!t->state.keypad_selected && !t->state.i2c_selected && !t->state.pdi_selected && !t->state.dma_selected && !t->state.rtc_selected && !t->state.sim_tx_selected && !t->state.bluetooth_selected && !t->state.data_uart_selected) { t->state.pending = false; }
-+        else if (!t->state.keypad_selected && !t->state.i2c_selected && !t->state.pdi_selected && !t->state.dma_selected && !t->state.rtc_selected && !t->state.sim_tx_selected && !t->state.bluetooth_selected && !t->state.mstick_selected && !t->state.data_uart_selected) { t->state.pending = false; }
++        else if (!t->state.keypad_selected && !t->state.i2c_selected && !t->state.pdi_selected && !t->state.dma_selected && !t->state.rtc_selected && !t->state.sim_tx_selected && !t->state.bluetooth_selected && !t->state.mstick_selected && !t->state.gpio_selected && !t->state.data_uart_selected) { t->state.pending = false; }
          t->state.secondary_acked = DBIRQ_SECONDARY_ACKED;
      } else {
 -        if (!t->state.secondary_acked && !t->state.dsp_selected && !t->state.sim_rx_selected) {
@@ -3539,37 +4336,39 @@ index 671b49eae2..4b2dbbbc6c 100644
          t->state.rtc_selected = false;
          t->state.bluetooth_selected = false;
 +        t->state.mstick_selected = false;
++        t->state.gpio_selected = false;
          t->state.data_uart_selected = false;
          t->state.paired_selected = false;
          t->state.i2c_selected = t->state.pdi_selected = t->state.dma_selected = t->state.dsp_selected = false;
-@@ -317,7 +350,8 @@ static const char *dbtimer_select_source(DB2010Timer *t)
+@@ -317,7 +359,8 @@ static const char *dbtimer_select_source(DB2010Timer *t)
      bool keypad = dbirq_keypad_routed(t);
      bool rtc = dbirq_rtc_routed(t);
      bool sim_rx=sim_rx_routed(t), sim_tx=sim_tx_routed(t), bt=bluetooth_routed(t), serial=data_uart_routed(t);
 -    if (!timer && !i2c && !pdi && !dma && !dsp && !keypad && !rtc && !sim_rx && !sim_tx && !bt && !serial) {
-+    bool edsp = edsp_routed(t), stick = mstick_routed(t);
-+    if (!stick && !edsp && !timer && !i2c && !pdi && !dma && !dsp && !keypad && !rtc && !sim_rx && !sim_tx && !bt && !serial) {
++    bool edsp = edsp_routed(t), stick = mstick_routed(t), gpio = gpio_routed(t);
++    if (!gpio && !stick && !edsp && !timer && !i2c && !pdi && !dma && !dsp && !keypad && !rtc && !sim_rx && !sim_tx && !bt && !serial) {
          return "irq_entry_without_routed_source";
      }
      if (!t->config.unlimited_irqs && t->state.irqs >= t->config.max_irqs) {
-@@ -337,6 +371,10 @@ static const char *dbtimer_select_source(DB2010Timer *t)
+@@ -337,6 +380,11 @@ static const char *dbtimer_select_source(DB2010Timer *t)
      t->state.sim_tx_selected=!other && !sim_rx && sim_tx;
      t->state.bluetooth_selected = !other && !sim_rx && !sim_tx && bt;
      t->state.data_uart_selected = !other && !sim_rx && !sim_tx && !bt && serial;
 +    t->state.edsp_selected = edsp && !other && !sim_rx && !sim_tx && !bt && !serial;
 +    t->state.mstick_selected = stick && !edsp && !other && !sim_rx && !sim_tx && !bt && !serial;
++    t->state.gpio_selected = gpio && !stick && !edsp && !other && !sim_rx && !sim_tx && !bt && !serial;
 +    if (t->state.mstick_selected) { t->state.mstick_irqs++; }
 +    if (t->state.edsp_selected) { t->state.edsp_pending = false; }
      if (t->state.data_uart_selected) { t->state.data_uart_irqs++; }
      if (t->state.bluetooth_selected) { t->state.bluetooth_irqs++; }
      if (t->state.sim_rx_selected) { t->state.sim_rx_irqs++; }
-@@ -359,13 +397,18 @@ static const char *dbtimer_select_source(DB2010Timer *t)
+@@ -359,13 +407,18 @@ static const char *dbtimer_select_source(DB2010Timer *t)
  }
  static const char *dbtimer_read_selected(DB2010Timer *t, const DB2010TimerEvent *e)
  {
-+    if (t->state.selected && t->state.mstick_selected) {
++    if (t->state.selected && (t->state.mstick_selected || t->state.gpio_selected)) {
 +        if (e->address == 0xfb020210) { return "irq_selection_wrong_bank"; }
-+        *e->value = e->address == 0xfb020110 ? 30 : 16;
++        *e->value = e->address == 0xfb020110 ? 30 : t->state.gpio_selected ? 5 : 16;
 +        return NULL;
 +    }
      if (e->address == 0xfb020310) {
@@ -3584,26 +4383,28 @@ index 671b49eae2..4b2dbbbc6c 100644
              ((t->state.i2c_selected || t->state.dma_selected || t->state.keypad_selected) ? 30 : 28) : (t->state.rtc_selected ? 15 : t->state.pdi_selected ? 13 : t->state.paired_selected ? 26 : 25);
      }
      return NULL;
-@@ -383,6 +426,8 @@ static const char *dbtimer_dispatch(DB2010Timer *t, const DB2010TimerEvent *e)
+@@ -383,6 +436,9 @@ static const char *dbtimer_dispatch(DB2010Timer *t, const DB2010TimerEvent *e)
      case DBIRQ_READ_SELECTION: return dbtimer_read_selected(t, e);
      case DBIRQ_SOURCE:
          switch (e->line) {
 +        case DBIRQ_EDSP: t->state.edsp_pending=e->level; break;
 +        case DBIRQ_MSTICK: t->state.mstick_pending = e->level; break;
++        case DBIRQ_GPIO: t->state.gpio_pending = e->level; break;
          case DBIRQ_DATA_UART: t->state.data_uart_pending=e->level; break;
          case DBIRQ_BLUETOOTH: t->state.bluetooth_pending=e->level; break;
          case DBIRQ_SIM_RX: t->state.sim_rx_pending=e->level; break;
-@@ -529,6 +574,8 @@ void dbtimer_input(void *opaque, bool level)
+@@ -529,6 +585,9 @@ void dbtimer_input(void *opaque, bool level)
  const bool *dbtimer_input_latch(const DB2010Timer *timer, DB2010IrqLine line)
  {
      switch (line) {
 +    case DBIRQ_EDSP: return &timer->state.edsp_pending;
 +    case DBIRQ_MSTICK: return &timer->state.mstick_pending;
++    case DBIRQ_GPIO: return &timer->state.gpio_pending;
      case DBIRQ_DATA_UART: return &timer->state.data_uart_pending;
      case DBIRQ_BLUETOOTH: return &timer->state.bluetooth_pending;
      case DBIRQ_SIM_RX: return &timer->state.sim_rx_pending;
 diff --git a/hw/arm/db2010-timer.h b/hw/arm/db2010-timer.h
-index e0ead0f2b1..563244c966 100644
+index e0ead0f..5fc2cf8 100644
 --- a/hw/arm/db2010-timer.h
 +++ b/hw/arm/db2010-timer.h
 @@ -19,6 +19,7 @@ typedef struct DB2010TimerConfig {
@@ -3622,26 +4423,27 @@ index e0ead0f2b1..563244c966 100644
      uint64_t dsp_irqs;
      bool rtc_pending, rtc_selected, rtc_input_level;
      uint64_t rtc_irqs;
-@@ -57,6 +59,8 @@ typedef struct DB2010TimerRuntime {
+@@ -57,6 +59,9 @@ typedef struct DB2010TimerRuntime {
      uint64_t sim_rx_irqs, sim_tx_irqs;
      bool bluetooth_pending, bluetooth_selected;
      uint64_t bluetooth_irqs;
 +    bool mstick_pending, mstick_selected;
++    bool gpio_pending, gpio_selected;
 +    uint64_t mstick_irqs;
      uint64_t last_cycles;
      uint64_t idle_cycles;
      uint64_t irqs;
-@@ -109,7 +113,7 @@ typedef struct QDict QDict;
+@@ -109,7 +114,7 @@ typedef struct QDict QDict;
  typedef struct QList QList;
  void dbtimer_export(DB2010Timer *model, QDict *snapshot, QList * irq_events);
  typedef enum DB2010IrqLine {
 -    DBIRQ_I2C, DBIRQ_PDI, DBIRQ_DMA, DBIRQ_DSP, DBIRQ_KEYPAD, DBIRQ_RTC, DBIRQ_SIM_RX, DBIRQ_SIM_TX, DBIRQ_BLUETOOTH, DBIRQ_DATA_UART,
-+    DBIRQ_I2C, DBIRQ_PDI, DBIRQ_DMA, DBIRQ_DSP, DBIRQ_KEYPAD, DBIRQ_RTC, DBIRQ_SIM_RX, DBIRQ_SIM_TX, DBIRQ_BLUETOOTH, DBIRQ_DATA_UART, DBIRQ_EDSP, DBIRQ_MSTICK,
++    DBIRQ_I2C, DBIRQ_PDI, DBIRQ_DMA, DBIRQ_DSP, DBIRQ_KEYPAD, DBIRQ_RTC, DBIRQ_SIM_RX, DBIRQ_SIM_TX, DBIRQ_BLUETOOTH, DBIRQ_DATA_UART, DBIRQ_EDSP, DBIRQ_MSTICK, DBIRQ_GPIO,
  } DB2010IrqLine;
  typedef struct DB2010IrqInput {
      DB2010Timer *timer;
 diff --git a/hw/arm/db2010-transfer-links.c b/hw/arm/db2010-transfer-links.c
-index b60c4879e8..8fc4955173 100644
+index b60c487..8fc4955 100644
 --- a/hw/arm/db2010-transfer-links.c
 +++ b/hw/arm/db2010-transfer-links.c
 @@ -47,7 +47,7 @@ const char *db2010_mailbox_access(void *opaque, DB2010Access *a)
@@ -3653,8 +4455,20 @@ index b60c4879e8..8fc4955173 100644
      if (s->has_dsp_peer && submit) {
          fault = dsp_peer_submit_fault(s);
          if (fault) { return fault; }
+diff --git a/hw/arm/db2010.c b/hw/arm/db2010.c
+index f44a17a..f3eb61d 100644
+--- a/hw/arm/db2010.c
++++ b/hw/arm/db2010.c
+@@ -60,6 +60,7 @@ static void db2010_init(MachineState *machine)
+     db2010_qom_reset(s);
+     db2010_reset(s);
+     db2010_checkpoint_register(s);
++    dbfr_sound_start(s->i2c->fm, s->i2c->pmic, s->fa->dsp_peer->output);
+ }
+ 
+ static bool get_research_guards(Object *obj, Error **errp)
 diff --git a/hw/arm/meson.build b/hw/arm/meson.build
-index a5382b3cb6..039c2317cb 100644
+index a5382b3..039c231 100644
 --- a/hw/arm/meson.build
 +++ b/hw/arm/meson.build
 @@ -1,9 +1,11 @@

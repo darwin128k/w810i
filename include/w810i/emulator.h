@@ -28,6 +28,8 @@ void emulator_status(Emulator *e, char *text, size_t size);
 /* gaps — сколько раз звук прервался посреди мелодии */
 void emulator_sound_stats(Emulator *e, unsigned *packets, unsigned *loud, unsigned *gaps);
 bool emulator_alive(Emulator *e);
+bool emulator_powered_off(Emulator *e); /* телефон выключили его же кнопкой */
+bool emulator_wants_files(Emulator *e); /* в телефоне выбрана передача файлов: он ждёт компьютер */
 /* Дожидается начатого сохранения, выключает телефон и освобождает всё. */
 void emulator_stop(Emulator *e);
 
