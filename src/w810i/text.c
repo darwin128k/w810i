@@ -1,21 +1,18 @@
 #include "w810i/text.h"
 #include "font.h"
+#include <lh/core/str/utf8.h>
+#include <math.h>
+#include <stddef.h>
+#include <string.h>
 
-static SDL_Texture *atlas;
+static Canvas atlas;
 
-bool text_init(SDL_Renderer *r, const char *png)
+bool text_init(const char *png) { return canvas_load(&atlas, png); }
+void text_free(void) { canvas_free(&atlas); }
+
+static const Glyph *glyph(uint32_t code)
 {
-    SDL_Surface *s = SDL_LoadPNG(png);
-    atlas = s ? SDL_CreateTextureFromSurface(r, s) : NULL;
-    SDL_DestroySurface(s);
-    if (atlas) { SDL_SetTextureBlendMode(atlas, SDL_BLENDMODE_BLEND); }
-    return atlas != NULL;
-}
-void text_free(void) { SDL_DestroyTexture(atlas); atlas = NULL; }
-
-static const Glyph *glyph(Uint32 code)
-{
-    int lo = 0, hi = SDL_arraysize(font_glyphs) - 1;
+    int lo = 0, hi = sizeof(font_glyphs) / sizeof(*font_glyphs) - 1;
     while (lo <= hi) {
         int mid = (lo + hi) / 2;
         if (font_glyphs[mid].code == code) { return &font_glyphs[mid]; }
@@ -26,34 +23,37 @@ static const Glyph *glyph(Uint32 code)
 static float width_n(const char *s, size_t bytes, float size)
 {
     float w = 0;
-    while (bytes) {
-        Uint32 code = SDL_StepUTF8(&s, &bytes);
-        if (!code) { break; }
+    for (const char *end = s + bytes; s < end;) {
+        uint32_t code = lh_str_utf8_get_next_code(&s);
         w += glyph(code)->advance;
     }
     return w * size / FONT_SIZE;
 }
-float text_width(const char *s, float size) { return width_n(s, SDL_strlen(s), size); }
+float text_width(const char *s, float size) { return width_n(s, strlen(s), size); }
 
-static void draw_n(SDL_Renderer *r, float x, float y, float size, SDL_Color c, const char *s, size_t bytes)
+static void draw_n(Canvas *c, float x, float y, float size, uint32_t color, const char *s, size_t bytes)
 {
     float k = size / FONT_SIZE;
-    SDL_SetTextureColorMod(atlas, c.r, c.g, c.b);
-    SDL_SetTextureAlphaMod(atlas, c.a);
-    while (bytes) {
-        Uint32 code = SDL_StepUTF8(&s, &bytes);
-        if (!code) { break; }
-        const Glyph *g = glyph(code);
-        SDL_FRect from = {g->x, 0, g->width, FONT_HEIGHT}, to = {x - FONT_PAD * k, y, g->width * k, FONT_HEIGHT * k};
-        SDL_RenderTexture(r, atlas, &from, &to);
+    for (const char *end = s + bytes; s < end;) {
+        const Glyph *g = glyph(lh_str_utf8_get_next_code(&s));
+        Canvas from = canvas_part(&atlas, (Box){g->x, 0, g->width, FONT_HEIGHT});
+        Canvas to = canvas_new((int)ceilf(g->width * k), (int)ceilf(FONT_HEIGHT * k));
+        canvas_scale(&from, &to);
+        for (int i = 0; i < to.width * to.height; i++) { /* в атласе важна только прозрачность */
+            uint8_t *p = to.pixels + i * 4;
+            p[0] = color >> 24; p[1] = color >> 16; p[2] = color >> 8;
+            p[3] = p[3] * (color & 255) / 255;
+        }
+        canvas_put(c, &to, (int)roundf(x - FONT_PAD * k), (int)roundf(y));
+        canvas_free(&to);
         x += g->advance * k;
     }
 }
-void text_draw(SDL_Renderer *r, float x, float y, float size, SDL_Color c, const char *s)
+void text_draw(Canvas *c, float x, float y, float size, uint32_t color, const char *s)
 {
-    draw_n(r, x, y, size, c, s, SDL_strlen(s));
+    draw_n(c, x, y, size, color, s, strlen(s));
 }
-void text_draw_box(SDL_Renderer *r, float x, float y, float width, float size, SDL_Color c, const char *s)
+void text_draw_box(Canvas *c, float x, float y, float width, float size, uint32_t color, const char *s)
 {
     struct { const char *s; size_t bytes; } lines[6];
     int n = 0;
@@ -72,6 +72,6 @@ void text_draw_box(SDL_Renderer *r, float x, float y, float width, float size, S
     }
     float step = size * 1.25f, top = y - step * n / 2;
     for (int i = 0; i < n; i++) {
-        draw_n(r, x - width_n(lines[i].s, lines[i].bytes, size) / 2, top + step * i, size, c, lines[i].s, lines[i].bytes);
+        draw_n(c, x - width_n(lines[i].s, lines[i].bytes, size) / 2, top + step * i, size, color, lines[i].s, lines[i].bytes);
     }
 }

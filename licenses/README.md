@@ -7,4 +7,5 @@
 | `assets/icon.png`, `res/icon.ico` | эмблема из [Sony Ericsson.svg](https://en.wikipedia.org/wiki/File:Sony_Ericsson.svg) | товарный знак, свободной лицензии нет: перед публикацией заменить |
 | `qemu/db2010-w810.patch` | правки к [qemu-db2010](https://github.com/danylokos/qemu-db2010) | GPL-2.0-or-later, как у QEMU |
 | `patches/Full_phone_functions_without_Sim_W810_R4EA031.vkp` | автор IronMaster | условия не указаны |
-| SDL 3, cJSON | скачиваются при сборке | zlib, MIT |
+| cJSON | скачивается при сборке | MIT |
+| [lh](https://github.com/darwin128K/lh) | подмодуль `subprojects/lh` | MIT |

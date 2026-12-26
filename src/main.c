@@ -1,22 +1,38 @@
 /* w810phone [ВАРИАНТ] — телефон W810 в окне без рамки. Справка: README.md. */
+#include "w810i/canvas.h"
 #include "w810i/emulator.h"
+#include "w810i/host.h"
+#include "w810i/keyboard.h"
 #include "w810i/text.h"
-#include <SDL3/SDL_main.h>
+#include <lh/os/app.h>
+#include <lh/os/app/backend/system.h>
+#include <lh/os/env.h>
+#include <lh/os/fs/dir.h>
+#include <lh/os/fs/path.h>
+#include <lh/os/shared.h>
+#include <lh/os/system/fs/path.h>
+#include <lh/os/tick.h>
+#include <lh/os/window.h>
+#include <lh/os/window/backend/system.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-static const SDL_Color WHITE = {235, 235, 235, 255}, GREY = {204, 204, 204, 255};
-#define ORANGE 0xff, 0x8a, 0x20, 0xff
+#define WHITE 0xebebebffu
+#define GREY 0xccccccffu
+#define ORANGE 0xff8a20ffu
+#define PI 3.14159265f
+#define TICK_MS 10
 
 typedef enum Action { ACT_SAVE, ACT_PLAY, ACT_POWER, ACT_TOP, ACT_MINIMIZE, ACT_CLOSE, ACT_COUNT } Action;
 static const char *const action_text[ACT_COUNT] = {
     "Сохранить", "Пуск / пауза", "Кнопка питания", "Поверх всех окон", "Свернуть", "Закрыть (без сохранения)"};
 
 typedef struct App {
-    SDL_Window *window;
-    SDL_Renderer *renderer;
-    SDL_Texture *face, *screen;
+    lh_os_app_t app;
+    lh_os_window_t window;
+    Canvas face, screen, view; /* корпус, экран телефона, готовая картинка окна */
     Emulator *phone;
     KeyQueue keys;
     float scale, k; /* точка экрана телефона и пиксель фото в единицах окна */
@@ -24,10 +40,9 @@ typedef struct App {
     unsigned serial, shown;
     char status[256];
     Key mouse, hover;
-    Key held[SDL_SCANCODE_COUNT]; /* какую кнопку зажала клавиша; +1, 0 — никакую */
-    bool dragging, native_drag, top, menu, dirty, running;
-    float drag_x, drag_y;
-    SDL_FRect menu_box;
+    Key held[256]; /* какую кнопку зажала клавиша; +1, 0 — никакую */
+    bool top, menu, dirty, fresh;
+    Box menu_box;
     int menu_item;
     /* сценарий --do для проверок */
     char *script;
@@ -37,24 +52,25 @@ typedef struct App {
 } App;
 
 static float px(float x) { return (x - CROP_X); }
-static SDL_FRect area(const App *a, float x0, float y0, float x1, float y1)
+static Box area(const App *a, float x0, float y0, float x1, float y1)
 {
-    return (SDL_FRect){(x0 - CROP_X) * a->k, (y0 - CROP_Y) * a->k, (x1 - x0) * a->k, (y1 - y0) * a->k};
+    int x = (int)roundf(px(x0) * a->k), y = (int)roundf((y0 - CROP_Y) * a->k);
+    return (Box){x, y, (int)roundf(px(x1) * a->k) - x, (int)roundf((y1 - CROP_Y) * a->k) - y};
+}
+static Box lcd(const App *a)
+{
+    return (Box){(int)roundf(px(LCD_X) * a->k), (int)roundf((LCD_Y - CROP_Y) * a->k),
+                 (int)roundf(SCREEN_W * a->scale), (int)roundf(SCREEN_H * a->scale)};
 }
 static Key hit(const App *a, float x, float y) { return key_at(x / a->k + CROP_X, y / a->k + CROP_Y); }
 
 /* ---- рисование ---- */
-static void outline(const App *a, Key key)
+static void outline(App *a, Key key)
 {
     const KeyInfo *info = &key_info[key];
-    SDL_FPoint p[49];
-    float cx = RING_X, cy = RING_Y, rx = RING_R, ry = RING_R, from = 0, sweep = 2 * SDL_PI_F;
+    float cx = RING_X, cy = RING_Y, rx = RING_R, ry = RING_R, from = 0, sweep = 2 * PI;
     if (info->x1 && !info->oval) {
-        SDL_FRect box = area(a, info->x0, info->y0, info->x1, info->y1);
-        for (int i = 0; i < 2; i++) {
-            SDL_RenderRect(a->renderer, &box);
-            box = (SDL_FRect){box.x + 1, box.y + 1, box.w - 2, box.h - 2};
-        }
+        canvas_border(&a->view, area(a, info->x0, info->y0, info->x1, info->y1), 2, ORANGE);
         return;
     }
     if (info->oval) {
@@ -62,75 +78,71 @@ static void outline(const App *a, Key key)
         rx = (info->x1 - info->x0) / 2.f; ry = (info->y1 - info->y0) / 2.f;
     } else if (key >= KEY_UP && key <= KEY_RIGHT) {
         float middle = key == KEY_RIGHT ? 0 : key == KEY_DOWN ? 0.5f : key == KEY_LEFT ? 1 : 1.5f;
-        from = (middle - 0.25f) * SDL_PI_F; sweep = SDL_PI_F / 2;
+        from = (middle - 0.25f) * PI; sweep = PI / 2;
     } else {
         return;
     }
-    for (int width = 0; width < 3; width++) {
-        for (int i = 0; i < 49; i++) {
-            float t = from + sweep * i / 48;
-            p[i].x = px(cx + rx * SDL_cosf(t)) * a->k - width * SDL_cosf(t);
-            p[i].y = (cy + ry * SDL_sinf(t) - CROP_Y) * a->k - width * SDL_sinf(t);
+    canvas_arc(&a->view, px(cx) * a->k, (cy - CROP_Y) * a->k, rx * a->k, ry * a->k, from, sweep, 3, ORANGE);
+}
+static int menu_row(const App *a) { return a->scale > 24 / 14.f ? (int)(14 * a->scale) : 24; }
+static void draw_menu(App *a)
+{
+    Box box = a->menu_box;
+    int row = menu_row(a);
+    float size = row * 0.55f;
+    canvas_fill(&a->view, box, 0x2b2d31f8);
+    canvas_border(&a->view, box, 1, 0x606369ff);
+    for (int i = 0; i < ACT_COUNT; i++) {
+        Box line = {box.x + 1, box.y + row * i + 1, box.w - 2, row};
+        if (i == a->menu_item) { canvas_fill(&a->view, line, 0xc44f00ff); }
+        if (i == ACT_TOP && a->top) {
+            canvas_fill(&a->view, (Box){line.x + row / 4, line.y + row / 3, row / 3, row / 3}, WHITE);
         }
-        SDL_RenderLines(a->renderer, p, 49);
+        text_draw(&a->view, line.x + row * 0.8f, line.y + (row - size * 1.2f) / 2, size, WHITE, action_text[i]);
     }
 }
-static float menu_row(const App *a) { return SDL_max(24, 14 * a->scale); }
-static void draw_menu(const App *a)
+static void draw_screen(App *a)
 {
-    float row = menu_row(a), size = row * 0.55f;
-    SDL_SetRenderDrawColor(a->renderer, 0x2b, 0x2d, 0x31, 0xf8);
-    SDL_RenderFillRect(a->renderer, &a->menu_box);
-    SDL_SetRenderDrawColor(a->renderer, 0x60, 0x63, 0x69, 0xff);
-    SDL_RenderRect(a->renderer, &a->menu_box);
-    for (int i = 0; i < ACT_COUNT; i++) {
-        SDL_FRect line = {a->menu_box.x + 1, a->menu_box.y + row * i + 1, a->menu_box.w - 2, row - 1};
-        if (i == a->menu_item) {
-            SDL_SetRenderDrawColor(a->renderer, 0xc4, 0x4f, 0x00, 0xff);
-            SDL_RenderFillRect(a->renderer, &line);
-        }
-        if (i == ACT_TOP && a->top) {
-            SDL_FRect mark = {line.x + row * 0.25f, line.y + row * 0.35f, row * 0.3f, row * 0.3f};
-            SDL_SetRenderDrawColor(a->renderer, WHITE.r, WHITE.g, WHITE.b, 255);
-            SDL_RenderFillRect(a->renderer, &mark);
-        }
-        text_draw(a->renderer, line.x + row * 0.8f, line.y + (row - size * 1.2f) / 2, size, WHITE, action_text[i]);
-    }
+    Canvas part = canvas_part(&a->view, lcd(a));
+    canvas_scale(&a->screen, &part);
 }
 static void draw(App *a)
 {
-    SDL_SetRenderDrawColor(a->renderer, 0, 0, 0, 0);
-    SDL_RenderClear(a->renderer);
-    SDL_RenderTexture(a->renderer, a->face, NULL, &(SDL_FRect){0, 0, a->width, a->height});
-    if (a->serial) {
-        SDL_FRect lcd = {SDL_roundf(px(LCD_X) * a->k), SDL_roundf((LCD_Y - CROP_Y) * a->k),
-                         SCREEN_W * a->scale, SCREEN_H * a->scale};
-        SDL_RenderTexture(a->renderer, a->screen, NULL, &lcd);
-    }
-    SDL_SetRenderDrawColor(a->renderer, ORANGE);
+    memcpy(a->view.pixels, a->face.pixels, (size_t)a->view.stride * a->view.height);
+    if (a->serial) { draw_screen(a); }
     for (int i = 0; i < KEY_COUNT; i++) { if (a->keys.down >> i & 1) { outline(a, (Key)i); } }
     /* надписи — на тёмном окошке внизу корпуса; останов важнее подсказки */
     bool trouble = !strncmp(a->status, "ОСТ", strlen("ОСТ")) || !strncmp(a->status, "ош", strlen("ош"));
     const char *note = a->hover != KEY_NONE && !trouble ? key_info[a->hover].label : a->status;
-    text_draw_box(a->renderer, px(805) * a->k, (2530 - CROP_Y) * a->k, 540 * a->k, 6 * a->scale, GREY, note);
+    text_draw_box(&a->view, px(805) * a->k, (2530 - CROP_Y) * a->k, 540 * a->k, 6 * a->scale, GREY, note);
     if (a->menu) { draw_menu(a); }
+}
+static void present(App *a, Box part)
+{
+    lh_os_window_surface_t surface;
+    lh_math_rect_t damage;
+    lh_os_window_surface_init(&surface, a->view.pixels, a->view.width, a->view.height, a->view.stride);
+    lh_math_rect_init(&damage, part.x, part.y, part.w, part.h);
+    lh_os_window_present(&a->window, &surface, &damage);
 }
 
 /* ---- меню ---- */
+static int clamp(int v, int max) { return v > max ? max : v < 0 ? 0 : v; }
 static void open_menu(App *a, float x, float y)
 {
-    float row = menu_row(a), w = 0;
-    for (int i = 0; i < ACT_COUNT; i++) { w = SDL_max(w, text_width(action_text[i], row * 0.55f)); }
+    int row = menu_row(a), h = row * ACT_COUNT + 2;
+    float w = 0;
+    for (int i = 0; i < ACT_COUNT; i++) { w = fmaxf(w, text_width(action_text[i], row * 0.55f)); }
     w += row * 1.3f;
-    a->menu_box = (SDL_FRect){SDL_clamp(x, 0, a->width - w), SDL_clamp(y, 0, a->height - row * ACT_COUNT - 2),
-                              w, row * ACT_COUNT + 2};
+    a->menu_box = (Box){clamp((int)x, a->width - (int)w), clamp((int)y, a->height - h), (int)w, h};
     a->menu = a->dirty = true;
     a->menu_item = -1;
 }
 static int menu_at(const App *a, float x, float y)
 {
-    if (!SDL_PointInRectFloat(&(SDL_FPoint){x, y}, &a->menu_box)) { return -1; }
-    return SDL_min((int)((y - a->menu_box.y) / menu_row(a)), ACT_COUNT - 1);
+    Box b = a->menu_box;
+    if (x < b.x || y < b.y || x >= b.x + b.w || y >= b.y + b.h) { return -1; }
+    return clamp((int)(y - b.y - 1) / menu_row(a), ACT_COUNT - 1);
 }
 static void click_key(App *a, Key key) { keys_press(&a->keys, key); keys_release(&a->keys, key); }
 static void act(App *a, int action)
@@ -141,149 +153,100 @@ static void act(App *a, int action)
     case ACT_SAVE: emulator_save(a->phone); break;
     case ACT_PLAY: click_key(a, KEY_PLAY_PAUSE); break;
     case ACT_POWER: click_key(a, KEY_POWER); break;
-    case ACT_TOP: a->top = !a->top; SDL_SetWindowAlwaysOnTop(a->window, a->top); break;
-    case ACT_MINIMIZE: SDL_MinimizeWindow(a->window); break;
-    case ACT_CLOSE: a->running = false; break;
+    case ACT_TOP: a->top = !a->top; lh_os_window_set_topmost(&a->window, a->top); break;
+    case ACT_MINIMIZE: lh_os_window_minimize(&a->window); break;
+    case ACT_CLOSE: lh_os_app_quit(&a->app); break;
     default: break;
     }
 }
 
 /* ---- ввод ---- */
-static Key key_from_keyboard(const SDL_KeyboardEvent *e)
+static void on_input(lh_self_ptr context, const lh_input_event_ptr e)
 {
-    bool shift = e->mod & SDL_KMOD_SHIFT;
-    switch (e->scancode) { /* цифровой блок не зависит от NumLock */
-    case SDL_SCANCODE_KP_ENTER: return KEY_SELECT;
-    case SDL_SCANCODE_KP_MULTIPLY: return KEY_STAR;
-    case SDL_SCANCODE_KP_PLUS: return KEY_VOLUME_UP;
-    case SDL_SCANCODE_KP_MINUS: return KEY_VOLUME_DOWN;
-    case SDL_SCANCODE_KP_0: return KEY_0;
-    case SDL_SCANCODE_8: if (shift) { return KEY_STAR; } break;
-    case SDL_SCANCODE_3: if (shift) { return KEY_HASH; } break;
-    default: break;
-    }
-    static const Key digits[] = {KEY_1, KEY_2, KEY_3, KEY_4, KEY_5, KEY_6, KEY_7, KEY_8, KEY_9};
-    if (e->scancode >= SDL_SCANCODE_KP_1 && e->scancode <= SDL_SCANCODE_KP_9) {
-        return digits[e->scancode - SDL_SCANCODE_KP_1];
-    }
-    if (e->scancode >= SDL_SCANCODE_1 && e->scancode <= SDL_SCANCODE_9) { return digits[e->scancode - SDL_SCANCODE_1]; }
-    switch (e->scancode) { /* по месту клавиши: русская раскладка не мешает */
-    case SDL_SCANCODE_0: return KEY_0;
-    case SDL_SCANCODE_UP: return KEY_UP;
-    case SDL_SCANCODE_DOWN: return KEY_DOWN;
-    case SDL_SCANCODE_LEFT: return KEY_LEFT;
-    case SDL_SCANCODE_RIGHT: return KEY_RIGHT;
-    case SDL_SCANCODE_RETURN: return KEY_SELECT;
-    case SDL_SCANCODE_F1: return KEY_SOFT_LEFT;
-    case SDL_SCANCODE_F2: return KEY_SOFT_RIGHT;
-    case SDL_SCANCODE_ESCAPE: return KEY_BACK;
-    case SDL_SCANCODE_BACKSPACE: return KEY_CLEAR;
-    case SDL_SCANCODE_W: return KEY_WALKMAN;
-    case SDL_SCANCODE_A: return KEY_ACTIVITY;
-    case SDL_SCANCODE_P: return KEY_PLAY_PAUSE;
-    case SDL_SCANCODE_EQUALS: return KEY_VOLUME_UP;
-    case SDL_SCANCODE_MINUS: return KEY_VOLUME_DOWN;
-    case SDL_SCANCODE_END: return KEY_POWER;
-    default: return KEY_NONE;
-    }
-}
-static SDL_HitTestResult SDLCALL drag_area(SDL_Window *w, const SDL_Point *p, void *opaque)
-{
-    (void)w;
-    const App *a = opaque;
-    return !a->menu && hit(a, p->x, p->y) == KEY_NONE ? SDL_HITTEST_DRAGGABLE : SDL_HITTEST_NORMAL;
-}
-static void on_event(App *a, const SDL_Event *e)
-{
-    switch (e->type) {
-    case SDL_EVENT_QUIT: case SDL_EVENT_WINDOW_CLOSE_REQUESTED: a->running = false; break;
-    case SDL_EVENT_WINDOW_EXPOSED: case SDL_EVENT_WINDOW_RESTORED: a->dirty = true; break;
-    case SDL_EVENT_WINDOW_MOUSE_LEAVE: a->hover = KEY_NONE; a->dirty = true; break;
-    case SDL_EVENT_WINDOW_FOCUS_LOST:
+    App *a = context;
+    float x = lh_input_event_get_x(e) / (float)LH_INPUT_COORD_ONE, y = lh_input_event_get_y(e) / (float)LH_INPUT_COORD_ONE;
+    lh_input_button_t button = lh_input_event_get_button(e);
+    unsigned code = lh_input_event_get_scancode(e) % 256;
+    switch (lh_input_event_get_kind(e)) {
+    case lh_input_kind_pointer_leave: a->hover = KEY_NONE; a->menu_item = -1; a->dirty = true; break;
+    case lh_input_kind_focus_out:
         keys_release_all(&a->keys);
-        SDL_zeroa(a->held);
+        memset(a->held, 0, sizeof(a->held));
         a->mouse = KEY_NONE;
-        a->dragging = a->menu = false;
+        a->menu = false;
         a->dirty = true;
         break;
-    case SDL_EVENT_KEY_DOWN: {
-        if (e->key.repeat) { break; }
+    case lh_input_kind_key_down: {
+        if (lh_input_event_is_repeat(e)) { break; }
         if (a->menu) {
-            if (e->key.scancode == SDL_SCANCODE_ESCAPE) { act(a, -1); }
+            if (lh_input_event_get_key(e) == lh_key_escape) { act(a, -1); }
             break;
         }
-        Key key = key_from_keyboard(&e->key);
+        Key key = key_from_keyboard(e);
         if (key == KEY_NONE) { break; }
-        a->held[e->key.scancode] = key + 1;
+        a->held[code] = key + 1;
         keys_press(&a->keys, key);
         break;
     }
-    case SDL_EVENT_KEY_UP: /* отпускаем то, что нажали: Shift мог измениться раньше */
-        if (a->held[e->key.scancode]) {
-            keys_release(&a->keys, a->held[e->key.scancode] - 1);
-            a->held[e->key.scancode] = 0;
+    case lh_input_kind_key_up: /* отпускаем то, что нажали: Shift мог измениться раньше */
+        if (a->held[code]) {
+            keys_release(&a->keys, a->held[code] - 1);
+            a->held[code] = 0;
         }
         break;
-    case SDL_EVENT_MOUSE_BUTTON_DOWN:
+    case lh_input_kind_pointer_down:
         if (a->menu) {
-            act(a, e->button.button == SDL_BUTTON_LEFT ? menu_at(a, e->button.x, e->button.y) : -1);
-        } else if (e->button.button == SDL_BUTTON_RIGHT) {
-            open_menu(a, e->button.x, e->button.y);
-        } else if (e->button.button == SDL_BUTTON_LEFT) {
-            a->mouse = hit(a, e->button.x, e->button.y);
+            act(a, button == lh_input_button_primary ? menu_at(a, x, y) : -1);
+        } else if (button == lh_input_button_secondary) {
+            open_menu(a, x, y);
+        } else if (button == lh_input_button_primary) {
+            a->mouse = hit(a, x, y);
             if (a->mouse != KEY_NONE) { keys_press(&a->keys, a->mouse); break; }
-            a->dragging = !a->native_drag;
-            a->drag_x = e->button.x;
-            a->drag_y = e->button.y;
+            lh_os_window_start_move(&a->window); /* за корпус окно двигает сама система */
         }
         break;
-    case SDL_EVENT_MOUSE_BUTTON_UP:
-        if (e->button.button != SDL_BUTTON_LEFT) { break; }
-        a->dragging = false;
+    case lh_input_kind_pointer_cancel:
+    case lh_input_kind_pointer_up:
+        if (button != lh_input_button_primary && lh_input_event_get_kind(e) == lh_input_kind_pointer_up) { break; }
         if (a->mouse != KEY_NONE) { keys_release(&a->keys, a->mouse); a->mouse = KEY_NONE; }
         break;
-    case SDL_EVENT_MOUSE_MOTION: {
-        if (a->dragging) {
-            float x, y;
-            SDL_GetGlobalMouseState(&x, &y);
-            SDL_SetWindowPosition(a->window, (int)(x - a->drag_x), (int)(y - a->drag_y));
-            break;
-        }
-        int item = a->menu ? menu_at(a, e->motion.x, e->motion.y) : -1;
-        Key key = a->menu ? KEY_NONE : hit(a, e->motion.x, e->motion.y);
+    case lh_input_kind_pointer_move: {
+        int item = a->menu ? menu_at(a, x, y) : -1;
+        Key key = a->menu ? KEY_NONE : hit(a, x, y);
         if (item != a->menu_item || key != a->hover) { a->dirty = true; }
         a->menu_item = item;
         a->hover = key;
         break;
     }
-    case SDL_EVENT_MOUSE_WHEEL:
-        if (!a->menu && a->keys.count < 6 && e->wheel.y != 0) { /* быстрый прокрут не копит очередь */
-            click_key(a, e->wheel.y > 0 ? KEY_UP : KEY_DOWN);
+    case lh_input_kind_wheel:
+        if (!a->menu && a->keys.count < 6 && lh_input_event_get_dy(e)) { /* быстрый прокрут не копит очередь */
+            click_key(a, lh_input_event_get_dy(e) > 0 ? KEY_UP : KEY_DOWN);
         }
         break;
     default: break;
     }
 }
+static void on_close(lh_os_window_t *window, lh_os_window_close_reason_t reason, lh_ptr context)
+{
+    (void)window; (void)reason;
+    lh_os_app_quit(&((App *)context)->app);
+}
 
 /* ---- сценарий --do: wait:мс tap:кнопка click:кнопка menu:номер shot:файл stats status ---- */
-static void push_button(App *a, float x, float y, int button)
+static void click(App *a, float x, float y)
 {
-    SDL_Event e = {0};
-    e.button.windowID = SDL_GetWindowID(a->window);
-    e.button.button = button;
-    e.button.x = x;
-    e.button.y = y;
-    e.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
-    SDL_PushEvent(&e);
-    e.type = SDL_EVENT_MOUSE_BUTTON_UP;
-    SDL_PushEvent(&e);
+    static const lh_input_kind_t kinds[] = {lh_input_kind_pointer_down, lh_input_kind_pointer_up};
+    for (int i = 0; i < 2; i++) {
+        lh_input_event_t e;
+        lh_input_event_init_pointer(&e, kinds[i], lh_input_device_kind_mouse, 0, lh_input_button_primary,
+                                    lh_input_coord_from_int((int)x), lh_input_coord_from_int((int)y), lh_os_tick_ms());
+        lh_os_window_on_native_input(&a->window, &e);
+    }
 }
 static void shot(App *a, const char *path)
 {
     draw(a);
-    SDL_Surface *s = SDL_RenderReadPixels(a->renderer, NULL);
-    if (!s || !SDL_SavePNG(s, path)) { fprintf(stderr, "снимок: %s\n", SDL_GetError()); a->failed = 1; }
-    SDL_DestroySurface(s);
+    if (!canvas_save(&a->view, path)) { fprintf(stderr, "снимок не записан: %s\n", path); a->failed = 1; }
     a->dirty = true;
 }
 static void run_script(App *a, uint64_t now)
@@ -295,18 +258,15 @@ static void run_script(App *a, uint64_t now)
         char *arg = strchr(step, ':');
         if (arg) { *arg++ = 0; } else { arg = ""; }
         Key key = key_by_name(arg);
-        if (!strcmp(step, "wait")) { a->script_at = now + SDL_atoi(arg); }
+        if (!strcmp(step, "wait")) { a->script_at = now + atoi(arg); }
         else if (!strcmp(step, "tap") && key != KEY_NONE) { click_key(a, key); }
         else if (!strcmp(step, "click") && key != KEY_NONE) {
             float x, y;
             key_center(key, &x, &y);
-            push_button(a, px(x) * a->k, (y - CROP_Y) * a->k, SDL_BUTTON_LEFT);
+            click(a, px(x) * a->k, (y - CROP_Y) * a->k);
         } else if (!strcmp(step, "menu")) {
             open_menu(a, a->width / 3.f, a->height / 3.f);
-            if (*arg) {
-                float row = menu_row(a);
-                push_button(a, a->menu_box.x + 5, a->menu_box.y + row * (SDL_atoi(arg) + 0.5f), SDL_BUTTON_LEFT);
-            }
+            if (*arg) { click(a, a->menu_box.x + 5, a->menu_box.y + menu_row(a) * (atoi(arg) + 0.5f)); }
         } else if (!strcmp(step, "shot")) { shot(a, arg); }
         else if (!strcmp(step, "stats")) {
             unsigned packets, loud, gaps;
@@ -319,57 +279,125 @@ static void run_script(App *a, uint64_t now)
             a->stats_at = now;
             a->stats_shown = a->shown;
         } else { fprintf(stderr, "непонятный шаг: %s:%s\n", step, arg); a->failed = 1; }
-        if (!a->script) { a->running = false; }
+        if (!a->script) { lh_os_app_quit(&a->app); }
     }
 }
 
+/* ---- шаг окна ---- */
+static void on_tick(lh_os_window_t *window, lh_ptr context)
+{
+    (void)window;
+    App *a = context;
+    static uint32_t pixels[SCREEN_W * SCREEN_H];
+    uint64_t now = lh_os_tick_ms64();
+    run_script(a, now);
+    while (keys_step(&a->keys, now)) {
+        emulator_keys(a->phone, a->keys.down);
+        a->dirty = true;
+    }
+    if (emulator_frame(a->phone, pixels, &a->serial)) {
+        for (int i = 0; i < SCREEN_W * SCREEN_H; i++) {
+            uint8_t *p = a->screen.pixels + i * 4;
+            p[0] = pixels[i] >> 16; p[1] = pixels[i] >> 8; p[2] = pixels[i]; p[3] = 255;
+        }
+        a->shown++;
+        a->fresh = true;
+    }
+    char status[sizeof(a->status)];
+    emulator_status(a->phone, status, sizeof(status));
+    if (strcmp(status, a->status)) { memcpy(a->status, status, sizeof(status)); a->dirty = true; }
+    if (a->dirty || (a->fresh && a->menu)) { /* меню может закрывать экран */
+        draw(a);
+        present(a, (Box){0, 0, a->width, a->height});
+    } else if (a->fresh) {
+        draw_screen(a);
+        present(a, lcd(a));
+    }
+    a->dirty = a->fresh = false;
+}
+
 /* ---- запуск ---- */
+/* Папка программы с «/» на конце или пустая строка. */
+static void program_dir(char *out, size_t size)
+{
+    lh_os_shared_t self;
+    lh_str_t text;
+    lh_os_shared_init(&self);
+    lh_str_init(&text);
+    const char *path = lh_os_shared_bind_executable(&self) ? lh_os_fs_path_to_cstr(lh_os_shared_get_path(&self), &text) : NULL;
+    snprintf(out, size, "%s", path ? path : "");
+    size_t n = strlen(out);
+    while (n && out[n - 1] != '/' && out[n - 1] != '\\') { n--; }
+    out[n] = 0;
+    lh_str_deinit(&text);
+    lh_os_shared_deinit(&self);
+}
+/* Журнал — в папке настроек пользователя: %APPDATA% или ~/.local/share. */
+static void log_path(char *out, size_t size, const char *variant)
+{
+    const char *base = lh_os_env_get("APPDATA"), *home = lh_os_env_get("HOME");
+    char dir[900];
+    snprintf(dir, sizeof(dir), "%s/w810/phone", base ? base : home ? home : ".");
+    if (!base && home) { snprintf(dir, sizeof(dir), "%s/.local/share/w810/phone", home); }
+    lh_fs_path_t path;
+    lh_str_view_t text;
+    lh_fs_path_init(&path);
+    lh_str_view_init(&text, dir);
+    lh_fs_path_set(&path, text, lh_os_system_fs_path_style_native());
+    lh_os_fs_dir_create_tree(&path);
+    lh_fs_path_deinit(&path);
+    snprintf(out, size, "%s/phone-%s.log", dir, variant);
+}
 static bool setup(App *a, float scale)
 {
-    SDL_Rect room = {0, 0, 1920, 1040};
-    SDL_GetDisplayUsableBounds(SDL_GetPrimaryDisplay(), &room);
     static const float scales[] = {2, 1.5f, 1};
-    for (size_t i = 0; !scale && i < SDL_arraysize(scales); i++) {
-        if (CROP_H * SCREEN_W * scales[i] / LCD_W <= room.h || i == 2) { scale = scales[i]; }
+    lh_os_app_backend_t app;
+    lh_os_window_backend_t window;
+    lh_math_rect_t room;
+    lh_os_app_init(&a->app);
+    lh_os_window_init(&a->window);
+    lh_os_app_backend_system_init(&app);
+    lh_os_window_backend_system_init(&window);
+    lh_os_app_install_backend(&a->app, &app, NULL);
+    lh_os_app_install_window_backend(&a->app, &window, NULL);
+    int height = lh_os_app_try_get_work_area(&a->app, &room) ? (int)lh_math_rect_get_height(&room) : 1040;
+    for (int i = 0; !scale && i < 3; i++) {
+        if (CROP_H * SCREEN_W * scales[i] / LCD_W <= height || i == 2) { scale = scales[i]; }
     }
     a->scale = scale;
     a->k = SCREEN_W * scale / LCD_W;
-    a->width = (int)SDL_roundf(CROP_W * a->k);
-    a->height = (int)SDL_roundf(CROP_H * a->k);
-    const char *base = SDL_GetBasePath();
-    char face[1024], font[1024];
-    SDL_snprintf(face, sizeof(face), "%sassets/face.png", base ? base : "");
-    SDL_snprintf(font, sizeof(font), "%sassets/font.png", base ? base : "");
-    SDL_Surface *s = SDL_LoadPNG(face);
-    a->window = s ? SDL_CreateWindow("W810i", a->width, a->height,
-        SDL_WINDOW_BORDERLESS | SDL_WINDOW_TRANSPARENT | SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_HIDDEN) : NULL;
-    a->renderer = a->window ? SDL_CreateRenderer(a->window, NULL) : NULL;
-    if (!a->renderer || !text_init(a->renderer, font)) { SDL_DestroySurface(s); return false; }
-    int pixels = a->width;
-    SDL_GetWindowSizeInPixels(a->window, &pixels, NULL);
-    SDL_SetRenderScale(a->renderer, (float)pixels / a->width, (float)pixels / a->width);
-    SDL_SetRenderDrawBlendMode(a->renderer, SDL_BLENDMODE_BLEND);
-    SDL_SetRenderVSync(a->renderer, 1);
-    /* уменьшаем один раз и плавно: линейная выборка при рисовании дала бы рябь на надписях */
-    SDL_Surface *fit = SDL_ScaleSurface(s, pixels, (int)SDL_roundf((float)a->height * pixels / a->width), SDL_SCALEMODE_LINEAR);
-    a->face = fit ? SDL_CreateTextureFromSurface(a->renderer, fit) : NULL;
-    SDL_Surface *shape = fit ? SDL_ScaleSurface(fit, a->width, a->height, SDL_SCALEMODE_LINEAR) : NULL;
-    if (shape) { SDL_SetWindowShape(a->window, shape); } /* щелчки мимо корпуса уходят дальше */
-#ifndef SDL_PLATFORM_WINDOWS /* там значок окна берётся из .exe, со всеми размерами */
-    char path[1024];
-    SDL_snprintf(path, sizeof(path), "%sassets/icon.png", base ? base : "");
-    SDL_Surface *icon = SDL_LoadPNG(path);
-    if (icon) { SDL_SetWindowIcon(a->window, icon); }
-    SDL_DestroySurface(icon);
-#endif
-    SDL_DestroySurface(shape); SDL_DestroySurface(fit); SDL_DestroySurface(s);
-    a->screen = SDL_CreateTexture(a->renderer, SDL_PIXELFORMAT_XRGB8888, SDL_TEXTUREACCESS_STREAMING, SCREEN_W, SCREEN_H);
-    if (!a->face || !a->screen) { return false; }
-    SDL_SetTextureScaleMode(a->screen, scale == SDL_floorf(scale) ? SDL_SCALEMODE_NEAREST : SDL_SCALEMODE_PIXELART);
-    /* Wayland не даёт программе двигать своё окно: просим об этом систему */
-    const char *driver = SDL_GetCurrentVideoDriver();
-    a->native_drag = driver && !strcmp(driver, "wayland");
-    if (a->native_drag) { SDL_SetWindowHitTest(a->window, drag_area, a); }
+    a->width = (int)roundf(CROP_W * a->k);
+    a->height = (int)roundf(CROP_H * a->k);
+
+    char base[900], path[1024];
+    Canvas photo, icon;
+    program_dir(base, sizeof(base));
+    snprintf(path, sizeof(path), "%sassets/font.png", base);
+    if (!text_init(path)) { fprintf(stderr, "нет файла %s\n", path); return false; }
+    snprintf(path, sizeof(path), "%sassets/face.png", base);
+    if (!canvas_load(&photo, path)) { fprintf(stderr, "нет файла %s\n", path); return false; }
+    a->face = canvas_new(a->width, a->height);
+    a->view = canvas_new(a->width, a->height);
+    a->screen = canvas_new(SCREEN_W, SCREEN_H);
+    canvas_scale(&photo, &a->face); /* один раз: дальше корпус только копируется */
+    canvas_free(&photo);
+
+    lh_os_window_set_frame_v(&a->window, lh_os_window_frame_own);
+    lh_os_window_set_translucent_v(&a->window, lh_bool_true); /* щелчки мимо корпуса уходят дальше */
+    lh_os_window_set_placement_v(&a->window, lh_os_window_placement_center);
+    lh_os_window_set_on_input(&a->window, on_input, a);
+    lh_os_window_set_on_close(&a->window, on_close, a);
+    if (!lh_os_window_open(&a->app, &a->window, "W810i", a->width, a->height)) {
+        fprintf(stderr, "не удалось открыть окно\n");
+        return false;
+    }
+    snprintf(path, sizeof(path), "%sassets/icon.png", base);
+    if (canvas_load(&icon, path)) {
+        lh_os_window_surface_t surface;
+        lh_os_window_surface_init(&surface, icon.pixels, icon.width, icon.height, icon.stride);
+        lh_os_window_set_icon(&a->window, &surface);
+        canvas_free(&icon);
+    }
     return true;
 }
 static int usage(void)
@@ -382,85 +410,51 @@ static bool safe_name(const char *s) { return *s && s[0] != '-' && !s[strspn(s, 
 
 int main(int argc, char **argv)
 {
-    const char *work = SDL_getenv("W810_WORK");
-    EmulatorConfig c = {.variant = "desk", .work = work ? work : "/root/w810/work", .distro = "Ubuntu-24.04",
+    Host host = host_default();
+    EmulatorConfig c = {.variant = "desk", .work = host.work, .distro = host.distro,
                         .qemu = "qemu-ea031", .shift = 3, .card_mb = 512};
     App *a = calloc(1, sizeof(*a));
     float scale = 0;
+    char *script = NULL;
     for (int i = 1; i < argc; i++) {
         const char *o = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
         if (!strcmp(o, "--mute")) { c.mute = true; continue; }
         if (o[0] != '-') { c.variant = o; continue; }
         if (!v) { return usage(); }
         i++;
-        if (!strcmp(o, "--scale")) { scale = (float)SDL_atof(v); }
-        else if (!strcmp(o, "--shift")) { c.shift = SDL_atoi(v); }
-        else if (!strcmp(o, "--card")) { c.card_mb = SDL_atoi(v); }
+        if (!strcmp(o, "--scale")) { scale = (float)atof(v); }
+        else if (!strcmp(o, "--shift")) { c.shift = atoi(v); }
+        else if (!strcmp(o, "--card")) { c.card_mb = atoi(v); }
         else if (!strcmp(o, "--work")) { c.work = v; }
         else if (!strcmp(o, "--distro")) { c.distro = v; }
         else if (!strcmp(o, "--qemu")) { c.qemu = v; }
         else if (!strcmp(o, "--log")) { c.log = v; }
-        else if (!strcmp(o, "--do")) { a->script = SDL_strdup(v); }
+        else if (!strcmp(o, "--do")) { a->script = script = strdup(v); }
         else { return usage(); }
     }
     if (!safe_name(c.variant) || c.shift < 2 || c.shift > 6 || (c.card_mb && (c.card_mb < 16 || c.card_mb > 2048)) || (scale && (scale < 1 || scale > 4))) { return usage(); }
     char log[1024];
     if (!c.log) {
-        char *pref = SDL_GetPrefPath("w810", "phone");
-        SDL_snprintf(log, sizeof(log), "%sphone-%s.log", pref ? pref : "", c.variant);
-        SDL_free(pref);
+        log_path(log, sizeof(log), c.variant);
         c.log = log;
     }
-    SDL_SetAppMetadata("W810i", NULL, "w810.phone");
-    if (!SDL_Init(SDL_INIT_VIDEO) || !setup(a, scale)) {
-        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "W810i", SDL_GetError(), NULL);
-        return 1;
-    }
-    if (!c.mute) { SDL_InitSubSystem(SDL_INIT_AUDIO); } /* без звука телефон тоже работает */
+    if (!setup(a, scale)) { return 1; }
     a->phone = emulator_start(&c);
     a->mouse = a->hover = KEY_NONE;
-    a->running = a->dirty = true;
-    a->stats_at = SDL_GetTicks();
-    draw(a);
-    SDL_RenderPresent(a->renderer);
-    SDL_ShowWindow(a->window);
-
-    uint32_t *pixels = malloc(SCREEN_W * SCREEN_H * sizeof(*pixels));
-    while (a->running) {
-        SDL_Event e;
-        if (SDL_WaitEventTimeout(&e, 4)) {
-            do { on_event(a, &e); } while (SDL_PollEvent(&e));
-        }
-        uint64_t now = SDL_GetTicks();
-        run_script(a, now);
-        while (keys_step(&a->keys, now)) {
-            emulator_keys(a->phone, a->keys.down);
-            a->dirty = true;
-        }
-        if (emulator_frame(a->phone, pixels, &a->serial)) {
-            SDL_UpdateTexture(a->screen, NULL, pixels, SCREEN_W * sizeof(*pixels));
-            a->shown++;
-            a->dirty = true;
-        }
-        char status[sizeof(a->status)];
-        emulator_status(a->phone, status, sizeof(status));
-        if (strcmp(status, a->status)) { memcpy(a->status, status, sizeof(status)); a->dirty = true; }
-        if (a->dirty) {
-            a->dirty = false;
-            draw(a);
-            SDL_RenderPresent(a->renderer);
-        }
-    }
-    SDL_HideWindow(a->window);
+    a->dirty = true;
+    a->stats_at = lh_os_tick_ms64();
+    on_tick(&a->window, a);
+    lh_os_window_set_on_tick(&a->window, on_tick, a, TICK_MS);
+    lh_os_app_run(&a->app);
+    lh_os_window_deinit(&a->window); /* окно исчезает сразу, телефон выключается следом */
     emulator_stop(a->phone);
     int code = a->failed;
+    lh_os_app_deinit(&a->app);
     text_free();
-    SDL_DestroyTexture(a->face);
-    SDL_DestroyTexture(a->screen);
-    SDL_DestroyRenderer(a->renderer);
-    SDL_DestroyWindow(a->window);
-    free(pixels);
+    canvas_free(&a->face);
+    canvas_free(&a->view);
+    canvas_free(&a->screen);
+    free(script);
     free(a);
-    SDL_Quit();
     return code;
 }

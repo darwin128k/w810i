@@ -226,11 +226,12 @@ char *proc_read_line(Proc *p)
 }
 char *proc_read_all(Proc *p, size_t *size)
 {
-    char *data = malloc(1);
-    size_t total = 0;
+    size_t total = 0, room = 1 << 16;
+    char *data = malloc(room);
     while (fill(p)) {
         size_t n = p->have - p->at;
-        data = realloc(data, total + n + 1);
+        while (total + n >= room) { room *= 2; } /* образ флеш-памяти — 64 МБ */
+        data = realloc(data, room);
         if (!data) { abort(); }
         memcpy(data + total, p->buffer + p->at, n);
         total += n; p->at = p->have;

@@ -1,4 +1,7 @@
 build*/
+subprojects/*
+!subprojects/*.wrap
+!subprojects/lh
 __pycache__/
 *.log
 

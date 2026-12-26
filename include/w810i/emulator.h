@@ -5,7 +5,7 @@
 #include <stddef.h>
 
 typedef struct EmulatorConfig {
-    const char *variant; /* имя из firmware.py list */
+    const char *variant; /* имя из w810fw list */
     const char *work;    /* папка с qemu, input/ и firmware/ (для Windows — внутри WSL) */
     const char *distro;  /* дистрибутив WSL; вне Windows не нужен */
     const char *qemu;    /* имя программы в work */

@@ -1,51 +1,65 @@
 # W810i
 
 Sony Ericsson W810i на компьютере: настоящая прошивка R4EA031 работает в эмуляторе
-на основе QEMU, а окно на C и SDL3 показывает корпус, экран и передаёт кнопки и звук.
+на основе QEMU, а окно на C и библиотеке [lh](https://github.com/darwin128K/lh) показывает корпус, экран и передаёт кнопки и звук.
 
 ## Папки
 
 ```
 include/w810i/   заголовки
 src/             main.c — окно, мышь, клавиатура, меню
+                 w810fw.c — сборщик телефонов
 src/w810i/       emulator.c — запуск QEMU, кадры, звук, сохранение
-                 proc.c — дочерние процессы, keys.c — кнопки, text.c — надписи
+                 firmware.c, mbn.c — сборка телефона из прошивки и патчи
+                 host.c, proc.c — команды в WSL, дочерние процессы
+                 keys.c — кнопки, keyboard.c — клавиши компьютера
+                 canvas.c — рисование, text.c — надписи
 test/            проверки, эмулятор для них не нужен
 assets/          корпус, шрифт и значок; копируются рядом с программой
-res/             значок для файла .exe
+res/             значок и манифест для файлов .exe
 qemu/            правки к QEMU одним файлом
 profiles/        описание железа W810 для эмулятора
 patches/         патчи прошивки .vkp
 firmware/        сюда кладутся файлы прошивки (в репозиторий не входят)
-scripts/         сборка QEMU и телефона
+scripts/         сборка QEMU
+subprojects/     lh (подмодуль git) и откуда Meson берёт cJSON
 licenses/        авторы и условия чужих материалов
 ```
 
 ## Сборка
 
-Эмулятор работает в Linux. В Windows он запускается через WSL (Ubuntu-24.04, пользователь
-root), а окно — обычная программа Windows.
+Всё собирает Meson. Нужны Meson 1.3+, CMake, Ninja и gcc; cJSON Meson скачает сам.
+Библиотека lh — подмодуль: `git clone --recurse-submodules` или `git submodule update --init`.
+Эмулятор работает в Linux. В Windows он собирается и запускается в WSL (Ubuntu-24.04,
+пользователь root), а окно — обычная программа Windows. В Linux (для Windows — в WSL)
+для сборки эмулятора нужны пакеты:
 
-**1. Эмулятор** (в Linux или WSL, от root):
+    apt install git build-essential cmake ninja-build python3 python3-venv pkg-config flex bison libglib2.0-dev zlib1g-dev
 
-    apt install git build-essential ninja-build python3 python3-venv pkg-config flex bison libglib2.0-dev zlib1g-dev
-    scripts/build-qemu.sh
+Python здесь требует система сборки QEMU, в самом проекте его нет.
 
-**2. Телефон.** Положите файлы из списка в [firmware/README.md](firmware/README.md), затем
-в Linux или WSL:
+Положите файлы прошивки из списка в [firmware/README.md](firmware/README.md), затем:
 
-    python3 scripts/firmware.py new desk
-    python3 scripts/firmware.py add desk patches/*.vkp
+    meson setup build
+    meson compile -C build          # окно w810phone и сборщик телефонов w810fw
+    meson compile -C build qemu     # эмулятор
+    meson compile -C build phone    # телефон desk, включается без SIM-карты
+    meson test -C build phone
 
-Патчи позволяют включить телефон без SIM-карты. Новый телефон при первом включении
-спросит язык и режим USB, как настоящий.
+Новый телефон при первом включении спросит язык и режим USB, как настоящий.
+Готовый телефон команда `phone` не трогает. Другие рабочая папка и дистрибутив WSL
+задаются при настройке: `meson setup build -Dwork=/путь -Ddistro=Имя`.
 
-**3. Окно** (в Windows или Linux). Нужны CMake 3.24+, Ninja, git и gcc или clang;
-SDL и cJSON CMake скачает сам:
+### Телефоны и патчи
 
-    cmake -S . -B build -G Ninja
-    ninja -C build
-    ctest --test-dir build
+    build/w810fw list                      телефоны и их патчи
+    build/w810fw new test desk             копия телефона desk
+    build/w810fw add test мой.vkp          поставить патч
+    build/w810fw remove test мой.vkp       снять патч
+    build/w810fw flash test -              вернуть заводскую память
+
+Телефон собирается заново при каждом изменении, поэтому патч снимается без следа.
+Все команды покажет `w810fw help`.
 
 ## Запуск
 
@@ -58,13 +72,17 @@ SDL и cJSON CMake скачает сам:
 | `--shift 2..6` | скорость процессора телефона, по умолчанию 3 (меньше — быстрее) |
 | `--card МБ` | размер новой карты памяти, 16–2048, по умолчанию 512; `0` — без карты |
 | `--mute` | без звука |
-| `--work ПАПКА` | рабочая папка (или переменная `W810_WORK`) |
+| `--work ПАПКА` | рабочая папка (или переменная `W810_WORK`), есть и у `w810fw` |
 | `--distro`, `--qemu`, `--log` | дистрибутив WSL, имя программы, журнал QEMU |
 | `--do "ШАГИ"` | сценарий для проверок: `wait:мс tap:кнопка click:кнопка menu:номер shot:файл stats` |
 
 Мышь нажимает кнопки на корпусе, за корпус окно перетаскивается, колесо листает,
 правая кнопка открывает меню. Клавиши: стрелки, Enter, F1/F2, Esc, Backspace, 0–9 `*` `#`,
 W (Walkman), A (меню действий), P (пуск), + и −, End (питание).
+В Windows цифровой блок набирает цифры при включённом NumLock, без него это стрелки.
+
+В Linux окну нужен X11 (или XWayland), звуку — ALSA. Если звук идёт через PulseAudio
+или PipeWire, поставьте пакет `libasound2-plugins`.
 
 ## Где хранится телефон
 

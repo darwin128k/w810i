@@ -1,13 +1,53 @@
 /* Проверки без эмулятора: кнопки, очередь нажатий, процессы, профиль, кадр. */
 #include "w810i/emulator.h"
+#include "w810i/mbn.h"
 #include "w810i/proc.h"
-#include <cJSON.h>
+#include <cjson/cJSON.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 static int bad;
 #define CHECK(x) do { if (!(x)) { printf("ОШИБКА %s:%d: %s\n", __FILE__, __LINE__, #x); bad++; } } while (0)
+
+static void put32(uint8_t *p, uint32_t v) { for (int i = 0; i < 4; i++) { p[i] = (uint8_t)(v >> 8 * i); } }
+
+static void check_firmware(void)
+{
+    /* Три записи вразнобой: вторая и третья стыкуются, вторая пересекает границу банка. */
+    static const struct { uint32_t address; int size; uint8_t fill; } want[] = {
+        {0x46000002, 4, 3}, {0x44140000, 8, 1}, {0x45fffffe, 4, 2}};
+    uint8_t file[0x380 + 3 + 3 * 8 + 16] = {0xba, 0xbe, 0, 3};
+    size_t at = 0x380 + 3;
+    put32(file + 0x2e8, 3);
+    for (int i = 0; i < 3; i++) {
+        put32(file + at, want[i].address); put32(file + at + 4, want[i].size);
+        memset(file + at + 8, want[i].fill, want[i].size);
+        at += 8 + want[i].size;
+    }
+    Span *s;
+    const char *why;
+    int n = mbn_load(file, sizeof(file), &s, &why);
+    CHECK(n == 3);
+    if (n == 3) {
+        CHECK(s[0].address == 0x44140000 && s[0].size == 8 && s[1].address == 0x45fffffe && s[1].size == 2);
+        CHECK(s[2].address == 0x46000000 && s[2].size == 6 && !memcmp(s[2].data, "\2\2\3\3\3\3", 6));
+        char error[200];
+        const char *good = ";note\r\n+44140000\r\n1: 0101 AAbb ; x\r\n2 : BB 0c\n";
+        CHECK(vkp_apply(&s[0], good, strlen(good), error, sizeof(error)));
+        CHECK(!memcmp(s[0].data, "\1\xaa\x0c\1", 4));
+        const char *wrong[] = {"44140000: 02 03", "44140007: 0101 0202", "4413ffff: 01 02", "44140000: 01 0203",
+                             "44140000 01 02", "44140000: 0101", ";", "44140000: 010 020", "1ffffffff: 01 02"};
+        for (size_t i = 0; i < sizeof(wrong) / sizeof(*wrong); i++) {
+            CHECK(!vkp_apply(&s[0], wrong[i], strlen(wrong[i]), error, sizeof(error)));
+        }
+        CHECK(!memcmp(s[0].data, "\1\xaa\x0c\1\1\1\1\1", 8));
+    }
+    spans_free(s, n);
+    CHECK(!mbn_load(file, sizeof(file) - 1, &s, &why) && !mbn_load(file, 10, &s, &why));
+    put32(file + 0x380 + 3, 0x45ffffff); /* наложение */
+    CHECK(!mbn_load(file, sizeof(file), &s, &why));
+}
 
 int main(int argc, char **argv)
 {
@@ -78,6 +118,7 @@ int main(int argc, char **argv)
     cJSON_free(live);
     CHECK(!emulator_live_profile("{oops", 3, NULL, 0));
 
+    check_firmware();
     size_t n = SCREEN_W * SCREEN_H * 4;
     char *hex = malloc(n + 1);
     uint32_t *pixels = malloc(SCREEN_W * SCREEN_H * 4);
