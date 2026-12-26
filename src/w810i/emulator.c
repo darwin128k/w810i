@@ -1,7 +1,7 @@
 #include "w810i/emulator.h"
 #include "w810i/firmware.h"
 #include "w810i/host.h"
-#include <cjson/cJSON.h>
+#include "w810i/json.h"
 #include <lh/core/atomic/uint.h>
 #include <lh/os/audio.h>
 #include <lh/os/condition.h>
@@ -58,92 +58,87 @@ static bool fail(Emulator *e, const char *text)
 /* ---- профиль ---- */
 char *emulator_live_profile(const char *json, int shift, const char *card, int card_mb)
 {
-    cJSON *prof = cJSON_Parse(json);
-    cJSON *timebase = cJSON_GetObjectItemCaseSensitive(prof, "timebase");
-    if (!cJSON_IsObject(timebase)) { cJSON_Delete(prof); return NULL; }
-    static const char *const off[] = {"record_diagnostics", "research_guards"}; /* в разы быстрее */
-    for (int i = 0; i < 2; i++) {
-        cJSON_DeleteItemFromObjectCaseSensitive(prof, off[i]);
-        cJSON_AddFalseToObject(prof, off[i]);
-    }
-    cJSON_DeleteItemFromObjectCaseSensitive(prof, "instruction_limit"); /* предел для опытов */
-    cJSON_DeleteItemFromObjectCaseSensitive(timebase, "icount_shift");
-    cJSON_AddNumberToObject(timebase, "icount_shift", shift);
+    Json *prof = json_parse(json), *timebase = json_get(prof, "timebase");
+    if (!json_is(timebase, lh_web_json_kind_object)) { json_free(prof); return NULL; }
+    lh_web_json_node_set_bool(json_put(prof, "record_diagnostics"), false); /* в разы быстрее */
+    lh_web_json_node_set_bool(json_put(prof, "research_guards"), false);
+    json_remove(prof, "instruction_limit"); /* предел для опытов */
+    lh_web_json_node_set_sint(json_put(timebase, "icount_shift"), shift);
     /* Условные задержки «две команды» идут вместе с процессором. */
-    for (cJSON *part = prof->child; part; part = part->next) {
-        cJSON *latency = cJSON_IsObject(part) ? cJSON_GetObjectItemCaseSensitive(part, "latency_ns") : NULL;
-        if (cJSON_IsNumber(latency) && latency->valuedouble == 128) { cJSON_SetNumberValue(latency, (2 << shift)); }
+    for (Json *part = lh_web_json_node_get_first_mut(prof); part; part = lh_web_json_node_get_next_mut(prof, part)) {
+        Json *latency = json_get(part, "latency_ns");
+        if (lh_web_json_node_get_uint_or(latency, 0) == 128) { lh_web_json_node_set_sint(latency, 2 << shift); }
     }
-    cJSON_DeleteItemFromObjectCaseSensitive(prof, "memorystick_slot");
-    cJSON *slot = cJSON_AddObjectToObject(prof, "memorystick_slot");
-    cJSON_AddStringToObject(slot, "profile", card ? "pro-card" : "gpio42-empty-slot");
+    Json *slot = json_put(prof, "memorystick_slot");
+    lh_web_json_node_set_object(slot);
+    json_put_text(slot, "profile", card ? "pro-card" : "gpio42-empty-slot");
     if (card) {
-        cJSON_AddStringToObject(slot, "image", card);
-        cJSON_AddNumberToObject(slot, "size_mb", card_mb);
+        json_put_text(slot, "image", card);
+        lh_web_json_node_set_sint(json_put(slot, "size_mb"), card_mb);
     }
-    char *text = cJSON_PrintUnformatted(prof);
-    cJSON_Delete(prof);
+    char *text = json_print(prof, 0);
+    json_free(prof);
     return text;
 }
 
 /* ---- QMP ---- */
-/* Пары имя-строка после команды, конец — NULL. Возвращает поле return (cJSON_Delete) или NULL. */
-static cJSON *qmp(Emulator *e, const char *command, ...)
+/* Пары имя-строка после команды, конец — NULL. Возвращает поле return (json_free) или NULL. */
+static Json *qmp(Emulator *e, const char *command, ...)
 {
-    cJSON *request = cJSON_CreateObject(), *arguments = cJSON_CreateObject();
-    cJSON_AddStringToObject(request, "execute", command);
-    cJSON_AddItemToObject(request, "arguments", arguments);
-    cJSON_AddStringToObject(request, "id", command);
+    Json *request = json_object();
+    json_put_text(request, "execute", command);
+    Json *arguments = json_put(request, "arguments");
+    lh_web_json_node_set_object(arguments);
+    json_put_text(request, "id", command);
     va_list args;
     va_start(args, command);
-    for (const char *name; (name = va_arg(args, const char *));) {
-        cJSON_AddStringToObject(arguments, name, va_arg(args, const char *));
-    }
+    for (const char *name; (name = va_arg(args, const char *));) { json_put_text(arguments, name, va_arg(args, const char *)); }
     va_end(args);
-    char *text = cJSON_PrintUnformatted(request);
-    cJSON_Delete(request);
+    char *text = json_print(request, 0);
+    json_free(request);
     bool sent = proc_write(e->qemu, text, strlen(text)) && proc_write(e->qemu, "\n", 1);
-    cJSON_free(text);
+    free(text);
     while (sent) {
         char *line = proc_read_line(e->qemu);
         if (!line) { break; }
-        cJSON *reply = cJSON_Parse(line);
+        Json *reply = json_parse(line);
         free(line);
-        const char *id = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(reply, "id"));
-        if (!id || strcmp(id, command)) { cJSON_Delete(reply); continue; } /* приветствие и события */
-        cJSON *result = cJSON_DetachItemFromObjectCaseSensitive(reply, "return");
-        if (!result) {
-            const char *why = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(
-                cJSON_GetObjectItemCaseSensitive(reply, "error"), "desc"));
+        const char *id = json_text(json_get(reply, "id"));
+        if (!id || strcmp(id, command)) { json_free(reply); continue; } /* приветствие и события */
+        Json *result = json_get(reply, "return");
+        if (result) {
+            lh_web_json_node_detach(result);
+        } else {
+            const char *why = json_text(json_get(json_get(reply, "error"), "desc"));
             fail(e, why ? why : "эмулятор вернул непонятный ответ");
         }
-        cJSON_Delete(reply);
+        json_free(reply);
         return result;
     }
     fail(e, "эмулятор завершился, подробности в журнале");
     return NULL;
 }
-static bool qmp_ok(Emulator *e, cJSON *result)
+static bool qmp_ok(Emulator *e, Json *result)
 {
     (void)e;
-    cJSON_Delete(result);
+    json_free(result);
     return result != NULL;
 }
 /* Свойство модели, внутри которого строка с JSON. */
-static cJSON *property(Emulator *e, const char *path, const char *name)
+static Json *property(Emulator *e, const char *path, const char *name)
 {
-    cJSON *result = qmp(e, "qom-get", "path", path, "property", name, NULL);
-    cJSON *inner = cJSON_Parse(cJSON_GetStringValue(result));
+    Json *result = qmp(e, "qom-get", "path", path, "property", name, NULL);
+    Json *inner = json_parse(json_text(result));
     if (result && !inner) { fail(e, "эмулятор вернул непонятный ответ"); }
-    cJSON_Delete(result);
+    json_free(result);
     return inner;
 }
 static bool find_keypad(Emulator *e, const char *path, int depth)
 {
-    cJSON *list = qmp(e, "qom-list", "path", path, NULL), *x;
+    Json *list = qmp(e, "qom-list", "path", path, NULL), *first = list ? lh_web_json_node_get_first_mut(list) : NULL;
     bool found = false;
-    cJSON_ArrayForEach(x, list) {
-        const char *name = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(x, "name"));
+    for (Json *x = first; x; x = lh_web_json_node_get_next_mut(list, x)) {
+        const char *name = json_text(json_get(x, "name"));
         if (name && !strcmp(name, "pressed")) {
             snprintf(e->keypad, sizeof(e->keypad), "%s", path);
             found = true;
@@ -151,16 +146,16 @@ static bool find_keypad(Emulator *e, const char *path, int depth)
         }
     }
     if (!found && depth < 6) {
-        cJSON_ArrayForEach(x, list) {
-            const char *name = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(x, "name"));
-            const char *type = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(x, "type"));
+        for (Json *x = first; x; x = lh_web_json_node_get_next_mut(list, x)) {
+            const char *name = json_text(json_get(x, "name"));
+            const char *type = json_text(json_get(x, "type"));
             char child[256];
             if (!name || !type || strncmp(type, "child<", 6)) { continue; }
             if (snprintf(child, sizeof(child), "%s/%s", path, name) >= (int)sizeof(child)) { continue; }
             if (find_keypad(e, child, depth + 1)) { found = true; break; }
         }
     }
-    cJSON_Delete(list);
+    json_free(list);
     return found;
 }
 
@@ -182,9 +177,9 @@ bool emulator_decode_frame(const char *hex, uint32_t *pixels)
 }
 static bool take_frame(Emulator *e, uint32_t *next, bool *moved)
 {
-    cJSON *display = property(e, "/machine", "display");
+    Json *display = property(e, "/machine", "display");
     if (!display) { return false; }
-    const char *hex = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(display, "pixels_hex"));
+    const char *hex = json_text(json_get(display, "pixels_hex"));
     if (emulator_decode_frame(hex, next) && memcmp(next, e->pixels, sizeof(e->pixels))) {
         lh_os_mutex_lock(&e->lock);
         memcpy(e->pixels, next, sizeof(e->pixels));
@@ -192,7 +187,7 @@ static bool take_frame(Emulator *e, uint32_t *next, bool *moved)
         lh_os_mutex_unlock(&e->lock);
         *moved = true;
     }
-    cJSON_Delete(display);
+    json_free(display);
     return true;
 }
 static bool send_keys(Emulator *e, uint32_t down)
@@ -245,11 +240,11 @@ static lh_void listen_sound(void *opaque)
         char header[4097];
         if (!n || n >= sizeof(header) || !proc_read(e->sound, header, n)) { break; }
         header[n] = 0;
-        cJSON *h = cJSON_Parse(header);
-        cJSON *count = cJSON_GetObjectItemCaseSensitive(h, "frame_count");
-        bool last = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(h, "eos"));
-        int bytes = cJSON_IsNumber(count) && count->valueint >= 0 && count->valueint <= 960 ? count->valueint * 4 : -1;
-        cJSON_Delete(h);
+        Json *h = json_parse(header);
+        uint64_t count = lh_web_json_node_get_uint_or(json_get(h, "frame_count"), UINT64_MAX);
+        bool last = lh_web_json_node_get_bool_or(json_get(h, "eos"), false);
+        int bytes = count <= 960 ? (int)count * 4 : -1;
+        json_free(h);
         pcm = realloc(pcm, PACKET_BYTES);
         if (bytes < 0 || !proc_read(e->sound, pcm, bytes)) { break; }
         lh_atomic_uint_fetch_add_relaxed(&e->packets, 1);
@@ -287,7 +282,7 @@ static bool boot(Emulator *e)
     if (!live) { return fail(e, "профиль прошивки повреждён"); }
     char *ready = shell(e, "set -e; mkdir -p cards \"live-$1\"; cd \"live-$1\"; rm -f sound.in sound.out; "
                            "mkfifo sound.in sound.out; cat > \"../input/live-$1.json\"", c->variant, NULL, live);
-    cJSON_free(live);
+    free(live);
     if (!ready) { return fail(e, "не удалось подготовить папку запуска"); }
     free(ready);
 
@@ -320,20 +315,19 @@ static bool boot(Emulator *e)
 }
 static bool check_running(Emulator *e, bool *stopped)
 {
-    cJSON *state = qmp(e, "query-status", NULL);
+    Json *state = qmp(e, "query-status", NULL);
     if (!state) { return false; }
-    bool running = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(state, "running"));
-    cJSON_Delete(state);
+    bool running = lh_web_json_node_get_bool_or(json_get(state, "running"), false);
+    json_free(state);
     if (running || *stopped) { return true; }
     *stopped = true;
-    cJSON *summary = property(e, "/machine", "summary");
+    Json *summary = property(e, "/machine", "summary");
     if (!summary) { return false; }
-    const char *why = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(
-        cJSON_GetObjectItemCaseSensitive(summary, "stop"), "reason"));
+    const char *why = json_text(json_get(json_get(summary, "stop"), "reason"));
     char text[256];
     snprintf(text, sizeof(text), "ОСТАНОВ: %s", why ? why : "причина неизвестна");
     set_status(e, text);
-    cJSON_Delete(summary);
+    json_free(summary);
     return true;
 }
 static lh_void work(void *opaque)

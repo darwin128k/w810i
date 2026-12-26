@@ -220,12 +220,13 @@ src/w810i/       emulator.c        starting QEMU, frames, sound, saving
                  keys.c keyboard.c phone keys, computer keys
                  canvas.c text.c   drawing
                  host.c proc.c     WSL commands, child processes
+                 json.c            shortcuts for the JSON of lh
 qemu/            changes to QEMU in one patch
 profiles/        W810 hardware description for the emulator
 patches/         firmware patches (.vkp)
 assets/ res/     phone body, font, icons
 scripts/         QEMU build
-subprojects/     lh (git submodule), cJSON
+subprojects/     lh (git submodule)
 test/            checks
 ```
 

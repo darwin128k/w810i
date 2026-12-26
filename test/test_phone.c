@@ -1,9 +1,10 @@
 /* Проверки без эмулятора: кнопки, очередь нажатий, процессы, профиль, кадр. */
 #include "w810i/emulator.h"
+#include "w810i/host.h"
+#include "w810i/json.h"
 #include "w810i/mbn.h"
 #include "w810i/proc.h"
 #include "w810i/touch.h"
-#include <cjson/cJSON.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -105,6 +106,26 @@ static void check_touch(void)
     CHECK(touch_start(&t, screen, 175, 195, 0) == KEY_HASH && !t.active);
 }
 
+static void check_json(void)
+{
+    static const char *const broken[] = {"", "{oops", "{\"a\":1,}", "[1] 2", "{\"a\":\"x"};
+    for (size_t i = 0; i < sizeof(broken) / sizeof(*broken); i++) { CHECK(!json_parse(broken[i])); }
+    CHECK(!json_parse(NULL) && !json_get(NULL, "a") && !json_text(NULL) && !json_is(NULL, lh_web_json_kind_object));
+    Json *j = json_parse(" {\"a\":{\"b\":\"x\\\"\\u0416\\n\"},\"n\":4276123456,\"empty\":\"\",\"list\":[1]}\r\n");
+    const char *b = json_text(json_get(json_get(j, "a"), "b")), *empty = json_text(json_get(j, "empty"));
+    CHECK(b && !strcmp(b, "x\"Ж\n") && empty && !*empty);
+    CHECK(!json_text(json_get(j, "n")) && !json_get(j, "B") && !json_get(json_get(j, "list"), "a"));
+    json_put_text(j, "a", "C:\\w \"1\"");
+    json_put_text(j, "new", "");
+    json_remove(j, "list");
+    json_remove(j, "нет такого");
+    char *text = json_print(j, 0);
+    CHECK(!strcmp(text, "{\"a\":\"C:\\\\w \\\"1\\\"\",\"n\":4276123456,\"empty\":\"\",\"new\":\"\"}"));
+    free(text);
+    json_free(j);
+    json_free(NULL);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "--echo")) { /* мы же в роли дочернего процесса */
@@ -114,6 +135,7 @@ int main(int argc, char **argv)
         for (int c; (c = getchar()) != EOF;) { putchar(c); }
         return 7;
     }
+    host_default(); /* память для lh */
     for (int i = 0; i < KEY_COUNT; i++) {
         float x, y;
         CHECK(key_by_name(key_info[i].name) == (Key)i);
@@ -165,15 +187,16 @@ int main(int argc, char **argv)
 
     char *live = emulator_live_profile("{\"entry\":4276123456,\"instruction_limit\":8000000000,\"record_diagnostics\":true,"
         "\"timebase\":{\"profile\":\"x\",\"icount_shift\":6},\"a\":{\"latency_ns\":128},\"b\":{\"latency_ns\":500}}", 3, "/c.img", 64);
-    cJSON *j = cJSON_Parse(live);
+    Json *j = json_parse(live);
     CHECK(live && strstr(live, "\"entry\":4276123456") && !strstr(live, "instruction_limit"));
     CHECK(live && strstr(live, "\"icount_shift\":3") && strstr(live, "\"latency_ns\":16") && strstr(live, "\"latency_ns\":500"));
-    CHECK(cJSON_IsFalse(cJSON_GetObjectItem(j, "record_diagnostics")) && cJSON_IsFalse(cJSON_GetObjectItem(j, "research_guards")));
+    CHECK(!lh_web_json_node_get_bool_or(json_get(j, "record_diagnostics"), true) && !lh_web_json_node_get_bool_or(json_get(j, "research_guards"), true));
     CHECK(live && strstr(live, "\"memorystick_slot\":{\"profile\":\"pro-card\",\"image\":\"/c.img\",\"size_mb\":64}"));
-    cJSON_Delete(j);
-    cJSON_free(live);
+    json_free(j);
+    free(live);
     CHECK(!emulator_live_profile("{oops", 3, NULL, 0));
 
+    check_json();
     check_firmware();
     check_touch();
     size_t n = SCREEN_W * SCREEN_H * 4;

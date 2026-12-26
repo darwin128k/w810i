@@ -9,5 +9,4 @@
 | `qemu/db2010-w810.patch` | правки к [qemu-db2010](https://github.com/danylokos/qemu-db2010) | GPL-2.0-or-later, как у QEMU |
 | `patches/Full_phone_functions_without_Sim_W810_R4EA031.vkp` | автор IronMaster | условия не указаны |
 | [opencore-amr](https://sourceforge.net/projects/opencore-amr/) | пакет системы, подключается при сборке эмулятора | Apache-2.0. С частями QEMU под GPL-2.0-only несовместима: собранный эмулятор не раздавать, только исходники |
-| cJSON | скачивается при сборке | MIT |
 | [lh](https://github.com/darwin128K/lh) | подмодуль `subprojects/lh` | MIT |

@@ -1,6 +1,6 @@
 #include "w810i/firmware.h"
+#include "w810i/json.h"
 #include "w810i/mbn.h"
-#include <cjson/cJSON.h>
 #include <lh/os/env.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -124,70 +124,71 @@ static bool load_variant(Firmware *f, const char *name, Variant *v)
     if (!firmware_exists(f, name, &exists)) { return false; }
     if (!exists) { return !strcmp(name, "native") || fail(f, "нет телефона %s", name); }
     char *text = host_shell(&f->host, "cat \"firmware/$1/variant.json\"", name, NULL, NULL, 0, NULL);
-    cJSON *json = cJSON_Parse(text), *list = cJSON_GetObjectItemCaseSensitive(json, "patches"), *item;
+    Json *json = json_parse(text), *list = json_get(json, "patches");
     free(text);
-    bool ok = cJSON_IsArray(list) || fail(f, "повреждён firmware/%s/variant.json", name);
-    const char *flash = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(json, "flash"));
+    bool ok = json_is(list, lh_web_json_kind_array) || fail(f, "повреждён firmware/%s/variant.json", name);
+    const char *flash = json_text(json_get(json, "flash"));
     if (flash) { v->flash = strdup(flash); }
-    cJSON_ArrayForEach(item, list) {
-        const char *patch = cJSON_GetStringValue(item);
+    for (Json *item = ok ? lh_web_json_node_get_first_mut(list) : NULL; item; item = lh_web_json_node_get_next_mut(list, item)) {
+        const char *patch = json_text(item);
         if (!patch || v->count == PATCHES_MAX) { ok = fail(f, "повреждён список патчей %s", name); break; }
         size_t size = 0;
         char *body = host_shell(&f->host, "cat \"firmware/$1/patches/$2\"", name, patch, NULL, 0, &size);
         if (!body) { ok = fail(f, "не читается патч %s телефона %s", patch, name); break; }
         v->patch[v->count++] = (Patch){strdup(patch), body, size};
     }
-    cJSON_Delete(json);
+    json_free(json);
     if (!ok) { variant_free(v); }
     return ok;
 }
 
 /* ---- профиль для QEMU ---- */
-static bool set_number(cJSON *object, const char *name, double value)
+static bool set_number(Json *object, const char *name, uint64_t value)
 {
-    cJSON *item = cJSON_GetObjectItemCaseSensitive(object, name);
-    if (!cJSON_IsNumber(item)) { return false; }
-    cJSON_SetNumberHelper(item, value);
+    Json *item = json_get(object, name);
+    if (!json_is(item, lh_web_json_kind_number)) { return false; }
+    lh_web_json_node_set_uint(item, value);
     return true;
 }
+static Json *first_of(Json *list) { return json_is(list, lh_web_json_kind_array) ? lh_web_json_node_get_first_mut(list) : NULL; }
 static char *make_profile(Firmware *f, const char *name, const Span *image, const Span *seeds, char *const *files, int count)
 {
     size_t size;
     char *text = (char *)project_file(f, PROFILE_FILE, &size), *out = NULL;
     if (!text) { return NULL; }
-    cJSON *json = cJSON_Parse(text);
+    Json *json = json_parse(text);
     free(text);
-    cJSON *region = cJSON_GetArrayItem(cJSON_GetObjectItemCaseSensitive(json, "regions"), 0);
-    cJSON *code = cJSON_GetArrayItem(cJSON_GetObjectItemCaseSensitive(json, "executable_ranges"), 0);
-    cJSON *reset = cJSON_GetObjectItemCaseSensitive(json, "dtcm_reset_record");
-    cJSON *words = cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(json, "fa_transfer"), "initial_halfwords"), *word;
+    Json *region = first_of(json_get(json, "regions"));
+    Json *code = first_of(json_get(json, "executable_ranges"));
+    Json *reset = json_get(json, "dtcm_reset_record");
+    Json *words = json_get(json_get(json, "fa_transfer"), "initial_halfwords");
     const uint8_t *e = image->data + 0x20;
-    bool ok = cJSON_IsObject(region) && cJSON_IsArray(words) && cJSON_IsString(cJSON_GetObjectItemCaseSensitive(reset, "profile")) &&
-        set_number(code, "start", image->address) && set_number(code, "end", (double)image->address + image->size) &&
+    bool ok = json_is(region, lh_web_json_kind_object) && json_is(words, lh_web_json_kind_array) && json_text(json_get(reset, "profile")) &&
+        set_number(code, "start", image->address) && set_number(code, "end", (uint64_t)image->address + image->size) &&
         set_number(json, "entry", e[0] | e[1] << 8 | e[2] << 16 | (uint32_t)e[3] << 24) &&
         set_number(reset, "address", 0x4200ffcc);
     if (ok) {
-        cJSON_ReplaceItemInObjectCaseSensitive(reset, "profile", cJSON_CreateString("cold-zero-w810-r4ea031-reset-record"));
-        cJSON *list = cJSON_CreateArray();
+        json_put_text(reset, "profile", "cold-zero-w810-r4ea031-reset-record");
+        Json *list = json_put(region, "seeds");
+        lh_web_json_node_set_array(list);
         for (int i = 0; i < count; i++) {
-            cJSON *seed = cJSON_CreateObject();
+            Json *seed = json_object();
             char *path = format("%s/firmware/%s/%s", f->host.work, name, files[i]);
-            cJSON_AddNumberToObject(seed, "address", seeds[i].address);
-            cJSON_AddStringToObject(seed, "file", path);
-            cJSON_AddItemToArray(list, seed);
+            lh_web_json_node_set_uint(json_put(seed, "address"), seeds[i].address);
+            json_put_text(seed, "file", path);
+            lh_web_json_node_push_back(list, seed);
             free(path);
         }
-        cJSON_ReplaceItemInObjectCaseSensitive(region, "seeds", list);
         /* Слова памяти DSP, которые прошивка читает до записи (неровные края 49 блоков
          * таблицы 0x443f7722; в R4DB005 — 0x443c99f2). Отличается одна пара. */
-        cJSON_ArrayForEach(word, words) {
-            double address = cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(word, "address"));
+        for (Json *word = first_of(words); word; word = lh_web_json_node_get_next_mut(words, word)) {
+            uint64_t address = lh_web_json_node_get_uint_or(json_get(word, "address"), 0);
             if (address == 46020 || address == 46021) { set_number(word, "address", address - 6); }
         }
-        out = cJSON_PrintUnformatted(json);
+        out = json_print(json, 0);
     }
     if (!out) { fail(f, "повреждён " PROFILE_FILE); }
-    cJSON_Delete(json);
+    json_free(json);
     return out;
 }
 static bool put(Firmware *f, const char *path, const void *data, size_t size)
@@ -228,12 +229,13 @@ static bool build(Firmware *f, const char *name, const Variant *v)
         }
     }
     ok = ok && (profile = make_profile(f, name, image, seeds, files, n));
-    cJSON *json = cJSON_CreateObject(), *list = cJSON_AddArrayToObject(json, "patches");
+    Json *json = json_object(), *list = json_put(json, "patches");
+    lh_web_json_node_set_array(list);
     for (int i = 0; ok && i < v->count; i++) {
         char *path = format("firmware/%s/patches/%s", name, v->patch[i].name);
         ok = put(f, path, v->patch[i].text, v->patch[i].size);
         free(path);
-        cJSON_AddItemToArray(list, cJSON_CreateString(v->patch[i].name));
+        json_push_text(list, v->patch[i].name);
     }
     for (int i = 0; ok && i < n; i++) {
         char *path = format("firmware/%s/%s", name, files[i]);
@@ -241,13 +243,13 @@ static bool build(Firmware *f, const char *name, const Variant *v)
         free(path);
     }
     if (ok) {
-        if (v->flash) { cJSON_AddStringToObject(json, "flash", v->flash); } else { cJSON_AddNullToObject(json, "flash"); }
-        char *text = cJSON_Print(json), *path = format("firmware/%s/variant.json", name), *live = format("input/fw-%s.json", name);
+        if (v->flash) { json_put_text(json, "flash", v->flash); } else { lh_web_json_node_set_null(json_put(json, "flash")); }
+        char *text = json_print(json, 4), *path = format("firmware/%s/variant.json", name), *live = format("input/fw-%s.json", name);
         ok = put(f, path, text, strlen(text)) && put(f, live, profile, strlen(profile));
-        cJSON_free(text); free(path); free(live);
+        free(text); free(path); free(live);
     }
-    cJSON_Delete(json);
-    cJSON_free(profile);
+    json_free(json);
+    free(profile);
     for (int i = 0; i < n; i++) { free(files[i]); }
     free(gdfs);
     free(flash);

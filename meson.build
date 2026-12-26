@@ -14,14 +14,14 @@ lh_options.add_cmake_defines({
 })
 lh_options.set_override_option('warning_level', '0')
 lh = import('cmake').subproject('lh', options: lh_options).dependency('lh')
-cjson = dependency('libcjson', static: true, default_options: ['default_library=static', 'warning_level=0'])
+math = meson.get_compiler('c').find_library('m', required: false)
 
 core = static_library('w810i',
-    'src/w810i/emulator.c', 'src/w810i/firmware.c', 'src/w810i/host.c',
+    'src/w810i/emulator.c', 'src/w810i/firmware.c', 'src/w810i/host.c', 'src/w810i/json.c',
     'src/w810i/keys.c', 'src/w810i/mbn.c', 'src/w810i/proc.c', 'src/w810i/touch.c',
-    include_directories: 'include', dependencies: [lh, cjson],
+    include_directories: 'include', dependencies: lh,
     c_args: ['-DW810_FILES="' + root + '"', '-DW810_WORK="' + work + '"', '-DW810_DISTRO="' + distro + '"'])
-core_dep = declare_dependency(link_with: core, include_directories: 'include', dependencies: [lh, cjson],
+core_dep = declare_dependency(link_with: core, include_directories: 'include', dependencies: [lh, math],
     link_args: windows ? ['-static'] : [])
 
 window = ['src/main.c', 'src/w810i/canvas.c', 'src/w810i/keyboard.c', 'src/w810i/text.c']
