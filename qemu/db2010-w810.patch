@@ -1,3 +1,32 @@
+diff --git a/accel/tcg/cpu-exec.c b/accel/tcg/cpu-exec.c
+index b2f4c80b55..0f595ba4f4 100644
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -122,13 +122,23 @@ static void print_delay(const SyncClocks *sc)
+     }
+ }
+ 
++/* A guest that cannot keep up runs slower instead of owing real time: a debt
++ * of many seconds would turn into many seconds of key press delay. */
++#define MAX_GUEST_DEBT 1000000000LL
++
+ static void init_delay_params(SyncClocks *sc, CPUState *cpu)
+ {
++    static int64_t forgiven;
++
+     if (!icount_align_option) {
+         return;
+     }
+     sc->realtime_clock = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL_RT);
+-    sc->diff_clk = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - sc->realtime_clock;
++    sc->diff_clk = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - sc->realtime_clock + forgiven;
++    if (sc->diff_clk < -MAX_GUEST_DEBT) {
++        forgiven -= sc->diff_clk + MAX_GUEST_DEBT;
++        sc->diff_clk = -MAX_GUEST_DEBT;
++    }
+     sc->last_cpu_icount
+         = cpu->icount_extra + cpu->neg.icount_decr.u16.low;
+     if (sc->diff_clk < max_delay) {
 diff --git a/hw/arm/db2010-aac-lc.c b/hw/arm/db2010-aac-lc.c
 index a2c89fc185..bbd4ec6538 100644
 --- a/hw/arm/db2010-aac-lc.c
@@ -90,11 +119,76 @@ index 4119f74e75..66352396bc 100644
 +                          unsigned bytes, unsigned source_rate,
 +                          unsigned source_channels, int16_t output[2048]);
  #endif
+diff --git a/hw/arm/db2010-amr.c b/hw/arm/db2010-amr.c
+new file mode 100644
+index 0000000000..50d5e875d0
+--- /dev/null
++++ b/hw/arm/db2010-amr.c
+@@ -0,0 +1,27 @@
++/* Host AMR-NB service over opencore-amrnb. The library allocates its state
++ * itself, and this machine has one speech decoder, so the handle lives here.
++ * SPDX-License-Identifier: GPL-2.0-or-later */
++#include "qemu/osdep.h"
++#include <opencore-amrnb/interf_dec.h>
++#include "db2010-amr.h"
++
++bool db2010_amr_decode(bool *primed, const uint8_t packet[DB2010_AMR_PACKET_BYTES],
++                       int16_t output[DB2010_AMR_SAMPLES * 2])
++{
++    static void *decoder;
++    /* 0..7: speech, 8: comfort noise, 15: nothing was sent (silence). */
++    unsigned type = (packet[0] >> 3) & 15;
++    if ((packet[0] & 0x83) || (type > 8 && type != 15)) { return false; }
++    if (!*primed) {
++        if (decoder) { Decoder_Interface_exit(decoder); }
++        decoder = Decoder_Interface_init();
++        if (!decoder) { return false; }
++        *primed = true;
++    }
++    int16_t pcm[DB2010_AMR_SAMPLES];
++    Decoder_Interface_Decode(decoder, packet, pcm, 0);
++    for (unsigned i = 0; i < DB2010_AMR_SAMPLES; i++) {
++        output[i * 2] = output[i * 2 + 1] = pcm[i];
++    }
++    return true;
++}
+diff --git a/hw/arm/db2010-amr.h b/hw/arm/db2010-amr.h
+new file mode 100644
+index 0000000000..7a8ff4efdd
+--- /dev/null
++++ b/hw/arm/db2010-amr.h
+@@ -0,0 +1,18 @@
++/* AMR narrow-band speech, the sound of phone-camera clips and voice notes.
++ * SPDX-License-Identifier: GPL-2.0-or-later */
++#ifndef HW_ARM_DB2010_AMR_H
++#define HW_ARM_DB2010_AMR_H
++#include <stdbool.h>
++#include <stdint.h>
++
++/* One ring packet carries one storage-format frame (type byte, then the
++ * speech bits), zero-filled to17 words whatever the bit rate. */
++#define DB2010_AMR_PACKET_BYTES 34
++#define DB2010_AMR_SAMPLES 160
++
++/* Decodes one20 ms frame into duplicated-mono pairs. `primed` is false on the
++ * first frame of a stream: the decoder history starts afresh and it is set.
++ * False: not an AMR frame type. */
++bool db2010_amr_decode(bool *primed, const uint8_t packet[DB2010_AMR_PACKET_BYTES],
++                       int16_t output[DB2010_AMR_SAMPLES * 2]);
++#endif
 diff --git a/hw/arm/db2010-audio-codec.c b/hw/arm/db2010-audio-codec.c
-index 8aebc90980..bc0b02633a 100644
+index 8aebc90980..1f364f7cd1 100644
 --- a/hw/arm/db2010-audio-codec.c
 +++ b/hw/arm/db2010-audio-codec.c
-@@ -29,11 +29,13 @@ unsigned db2010_audio_frame_bytes(DB2010AudioRuntime *a)
+@@ -16,6 +16,7 @@ static bool layer3_header(const uint8_t *b)
+ 
+ unsigned db2010_audio_frame_bytes(DB2010AudioRuntime *a)
+ {
++    if (a->source_codec == 5) { return DB2010_AMR_PACKET_BYTES; }
+     if (a->source_codec == 1) {
+         if (a->input_bytes < 8) { return 8; }
+         unsigned bytes = (a->input[4] << 5) | (a->input[5] >> 3);
+@@ -29,11 +30,13 @@ unsigned db2010_audio_frame_bytes(DB2010AudioRuntime *a)
  
  static const char *aac_decode(DB2010AudioRuntime *a)
  {
@@ -110,7 +204,7 @@ index 8aebc90980..bc0b02633a 100644
          return NULL;
      }
      if (a->input_bytes < 8) { return NULL; }
-@@ -41,7 +43,7 @@ static const char *aac_decode(DB2010AudioRuntime *a)
+@@ -41,7 +44,7 @@ static const char *aac_decode(DB2010AudioRuntime *a)
      unsigned bytes = (b[4] << 5) | (b[5] >> 3);
      /* Original4488E864 length/sequence packing, not standard ADTS.
       * One zero alignment byte belongs to this individual native access unit. */
@@ -119,7 +213,7 @@ index 8aebc90980..bc0b02633a 100644
          (b[5] & 7) != 7 || b[7]) {
          return "dsp_peer_aac_source_header_unmodeled";
      }
-@@ -52,10 +54,10 @@ static const char *aac_decode(DB2010AudioRuntime *a)
+@@ -52,19 +55,38 @@ static const char *aac_decode(DB2010AudioRuntime *a)
      if (a->input_bytes < padded) { return NULL; }
      if ((bytes & 1) && b[bytes]) { return "dsp_peer_aac_alignment_unmodeled"; }
      int16_t pcm[2048];
@@ -132,7 +226,35 @@ index 8aebc90980..bc0b02633a 100644
      a->frames_decoded++;
      a->input_bytes -= padded;
      memmove(a->input, a->input + padded, a->input_bytes);
-@@ -99,6 +101,12 @@ const char *db2010_audio_decode(DB2010AudioRuntime *a)
+     return NULL;
+ }
+ 
++static const char *amr_decode(DB2010AudioRuntime *a)
++{
++    if (a->eof && !a->input_bytes) {
++        a->pcm_frames = db2010_audio_resample(&a->resampler, NULL, 0, a->pcm, true, a->source_rate);
++        return NULL;
++    }
++    if (a->input_bytes < DB2010_AMR_PACKET_BYTES) { return NULL; }
++    int16_t pcm[DB2010_AMR_SAMPLES * 2];
++    if (!db2010_amr_decode(&a->amr_primed, a->input, pcm)) {
++        return "dsp_peer_amr_frame_type_unmodeled";
++    }
++    a->pcm_frames = db2010_audio_resample(&a->resampler, pcm, DB2010_AMR_SAMPLES, a->pcm, false, a->source_rate);
++    a->frames_decoded++;
++    a->input_bytes -= DB2010_AMR_PACKET_BYTES;
++    memmove(a->input, a->input + DB2010_AMR_PACKET_BYTES, a->input_bytes);
++    return NULL;
++}
++
+ const char *db2010_audio_decode(DB2010AudioRuntime *a)
+ {
+     if (a->source_codec == 1) { return aac_decode(a); }
++    if (a->source_codec == 5) { return amr_decode(a); }
+     if (a->source_codec) { return "dsp_peer_audio_source_format_unmodeled"; }
+     unsigned rate = a->source_rate ? a->source_rate : 48000;
+     unsigned channels = a->source_channels ? a->source_channels : 2;
+@@ -99,6 +121,12 @@ const char *db2010_audio_decode(DB2010AudioRuntime *a)
      mp3dec_t decoder = a->decoder;
      int16_t pcm[MINIMP3_MAX_SAMPLES_PER_FRAME] = {0};
      int frames = mp3dec_decode_frame(&decoder, b, bytes, pcm, &info);
@@ -145,6 +267,29 @@ index 8aebc90980..bc0b02633a 100644
      if (frames != hdr_frame_samples(b) || info.frame_bytes != bytes ||
          info.frame_offset || info.hz != rate || info.channels != channels ||
          info.layer != 3 || info.bitrate_kbps != hdr_bitrate_kbps(b)) {
+diff --git a/hw/arm/db2010-audio-codec.h b/hw/arm/db2010-audio-codec.h
+index af5cb491bc..2cd615e021 100644
+--- a/hw/arm/db2010-audio-codec.h
++++ b/hw/arm/db2010-audio-codec.h
+@@ -5,6 +5,7 @@
+ #include "db2010-audio-samples.h"
+ #include "db2010-audio-resample.h"
+ #include "db2010-aac-lc.h"
++#include "db2010-amr.h"
+ /* Worst legal Layer III frame:576 samples at8kHz ->3456 at48kHz.
+  * Input holds a maximal1441-byte frame plus one full794-word ring payload. */
+ #define DB2010_AUDIO_MAX_PCM_FRAMES 3456
+@@ -23,8 +24,9 @@ typedef struct DB2010AudioRuntime {
+     bool active, eof, completed, credit_notify;
+     bool interrupted;
+     bool paused;
+-    unsigned source_codec; /* 0: inherited Layer III;1: recovered AAC-LC service. */
++    unsigned source_codec; /* 0: inherited Layer III;1: recovered AAC-LC service;5: AMR-NB speech. */
+     DB2010AacLc aac;
++    bool amr_primed; /* false after a restore: decoder history starts afresh */
+     bool underrun, underrun_notified;
+     uint64_t underruns_offered, underruns_acked;
+     unsigned credit, rx_kind;
 diff --git a/hw/arm/db2010-audio-output.c b/hw/arm/db2010-audio-output.c
 index 4820a0ef08..ea7ef3f334 100644
 --- a/hw/arm/db2010-audio-output.c
@@ -283,18 +428,23 @@ index f3ac048b25..86300a7467 100644
      if (s->has_nand && !cp_nand(c, s->nand)) { return false; }
      return !c->invalid && !qemu_file_get_error(c->file);
 diff --git a/hw/arm/db2010-components.h b/hw/arm/db2010-components.h
-index 94b9a7fb23..25e023c754 100644
+index 94b9a7fb23..4458b27682 100644
 --- a/hw/arm/db2010-components.h
 +++ b/hw/arm/db2010-components.h
-@@ -3,6 +3,7 @@
+@@ -3,8 +3,12 @@
  #define DB2010_COMPONENTS_H
  #include "db2010-links.h"
  #include "db2010-keypad.h"
 +#include "db2010-mstick.h"
  #include "db2010-bus.h"
  #include "db2010-timer.h"
++/* Bus time of one 16-byte burst: about 10 MB/s, 8 ms for a full screen. An
++ * assumption, not a measurement. Without it games redraw 200 times a second. */
++#define DB2010_DISPLAY_BURST_NS 1600
  typedef struct DB2010F500Control DB2010F500Control;
-@@ -43,6 +44,7 @@ typedef struct DB2010Power {
+ typedef struct DB2010Nand DB2010Nand;
+ #include "db2010-dma.h"
+@@ -43,6 +47,7 @@ typedef struct DB2010Power {
      uint32_t initial_power;
      uint32_t power_mask;
      bool allow_startup_release;
@@ -302,7 +452,7 @@ index 94b9a7fb23..25e023c754 100644
      unsigned startup_releases;
  } DB2010Power;
  typedef struct DB2010Startup {
-@@ -56,6 +58,7 @@ typedef struct DB2010Uart {
+@@ -56,6 +61,7 @@ typedef struct DB2010Uart {
      uint64_t uart_bytes[4];
      bool bluetooth_enabled, bluetooth_error_peer, bluetooth_rx_timeout;
      uint16_t bluetooth_mask;
@@ -310,7 +460,7 @@ index 94b9a7fb23..25e023c754 100644
      uint8_t bluetooth_tx_pos, bluetooth_rx_pos, bluetooth_command;
      uint8_t bluetooth_ack_level; /* Configuration, not runtime state. */
      uint16_t bluetooth_opcode;
-@@ -69,6 +72,7 @@ typedef struct DB2010Uart {
+@@ -69,6 +75,7 @@ typedef struct DB2010Uart {
      uint16_t data_presence_events;
      uint64_t data_cable_transitions;
      bool data_enabled, data_mode_known, data_timeout, data_autobaud;
@@ -318,7 +468,7 @@ index 94b9a7fb23..25e023c754 100644
      uint16_t data_mode, data_mask, data_head, data_count;
      uint8_t data_rx[256], data_training;
      uint64_t data_rx_bytes, data_received, data_autobauds;
-@@ -97,6 +101,7 @@ typedef struct DB2010RegisterBank {
+@@ -97,6 +104,7 @@ typedef struct DB2010RegisterBank {
      bool has_serial, data_uart_flow;
      uint32_t serial_levels;
      bool has_memorystick_slot;
@@ -326,7 +476,7 @@ index 94b9a7fb23..25e023c754 100644
      bool has_f500;
      uint64_t f500_commands;
      DB2010Timer *timer;
-@@ -177,7 +182,7 @@ void display_dma_advance(DB2010Display *s);
+@@ -177,7 +185,7 @@ void display_dma_advance(DB2010Display *s);
  const DB2010RegMap *db2010_controller_map(void);
  const DB2010RegMap *db2010_region_map(void);
  const DB2010RegMap *db2010_absent_map(void);
@@ -635,7 +785,7 @@ index dcb413a29c..09d2bd41db 100644
      if (s->synthetic_kgen && (pc == 0xffff12a2 || pc == 0xffff12be ||
                                (s->kgen_final && pc == 0xffff12c2))) {
 diff --git a/hw/arm/db2010-display.c b/hw/arm/db2010-display.c
-index 9e21ee4081..1877723108 100644
+index 9e21ee4081..cb22cdb09d 100644
 --- a/hw/arm/db2010-display.c
 +++ b/hw/arm/db2010-display.c
 @@ -4,6 +4,17 @@
@@ -682,7 +832,7 @@ index 9e21ee4081..1877723108 100644
 +                s->display_completed = *s->time.count;
 +            }
 +        }
-+        if (s->pdi.config.w810_cold_latches && (s->panel->index != 0x5c || !s->pdi.state.rs[0])) {
++        if (!s->omit_diagnostics && s->pdi.config.w810_cold_latches && (s->panel->index != 0x5c || !s->pdi.state.rs[0])) {
 +            fprintf(stderr, "W810 PDI native PC=%08x packet:", a->pc);
 +            for (unsigned i=0;i<s->pdi.state.packet_size;i++) fprintf(stderr," %02x/%u",s->pdi.state.packet[i],s->pdi.state.rs[i]);
 +            fprintf(stderr,"\n");
@@ -719,6 +869,15 @@ index 9e21ee4081..1877723108 100644
      if (s->dma->config.display_stream && s->display_first_burst_done) {
          g_byte_array_set_size(s->display_pixels, 0);
          qobject_unref(s->display_bursts);s->display_bursts = qlist_new();
+@@ -162,7 +195,7 @@ static void display_first_burst(DB2010Display *s)
+     s->display_first_burst_done = true;
+     if (s->dma->config.display_frame) {
+         s->display_source = source; s->display_started = (*s->time.count);
+-        s->display_due = db2010_virtual_ns() + 64;
++        s->display_due = db2010_virtual_ns() + DB2010_DISPLAY_BURST_NS;
+     }
+ }
+ 
 @@ -186,7 +219,7 @@ static bool display_burst(DB2010Display *s)
  {
      uint32_t source = s->dma->state.channel[5][0]; unsigned n = MIN(16, s->pdi.state.dma_bytes);
@@ -728,6 +887,15 @@ index 9e21ee4081..1877723108 100644
          db2010_link_stop(&s->faults, "display_dma_progress_unmodeled", source, n); return false;
      }
      DB2010MemoryView view;
+@@ -204,7 +237,7 @@ DB2010MemoryView *r = db2010_memory_view(&s->memory, source, n, &view);
+         qlist_append(s->display_bursts, burst);
+     }
+     display_pixels(s, data, n);
+-    dbdma_source_advance(s->dma, 5, n); s->pdi.state.dma_bytes -= n; s->display_due += 64;
++    dbdma_source_advance(s->dma, 5, n); s->pdi.state.dma_bytes -= n; s->display_due += DB2010_DISPLAY_BURST_NS;
+ 
+     return true;
+ }
 @@ -216,14 +249,12 @@ static void display_complete(DB2010Display *s)
      if (s->dma->config.display_stream) {
          s->display_frame_count++;
@@ -745,8 +913,17 @@ index 9e21ee4081..1877723108 100644
              }
              qdict_put_int(frame, "cursor_start", s->panel->started_cursor);
              qdict_put_int(frame, "cursor_end", s->panel->cursor);
+@@ -303,7 +334,7 @@ void db2010_display_export(DB2010Display *model, QDict *snapshot)
+             GString *hex = g_string_sized_new(model->display_pixels->len * 2);
+             for (unsigned i = 0; i < model->display_pixels->len; i++) { g_string_append_printf(hex, "%02x", model->display_pixels->data[i]); }
+             qdict_put_str(frame, "pixels_hex", hex->str); g_string_free(hex, true);
+-            qdict_put_str(frame, "model", "synthetic-one-16-byte-burst-per-64ns");
++            qdict_put_str(frame, "model", "synthetic-one-16-byte-burst-per-1600ns");
+             qdict_put_int(frame, "source", model->display_source);
+             qdict_put_int(frame, "started", model->display_started);
+             qdict_put_int(frame, "completed", model->display_completed);
 diff --git a/hw/arm/db2010-dsp-peer.c b/hw/arm/db2010-dsp-peer.c
-index 8b38516ea9..657ae4716b 100644
+index 8b38516ea9..c0644e5377 100644
 --- a/hw/arm/db2010-dsp-peer.c
 +++ b/hw/arm/db2010-dsp-peer.c
 @@ -7,6 +7,17 @@
@@ -767,7 +944,21 @@ index 8b38516ea9..657ae4716b 100644
  typedef enum DB2010DspEventKind { DBDSP_REQUEST, DBDSP_TICK, DBDSP_ACK_STATUS } DB2010DspEventKind;
  typedef struct DB2010DspEvent {
      DB2010DspEventKind kind;
-@@ -350,7 +361,7 @@ const char *dsp_peer_submit_fault(DB2010FaLink *s)
+@@ -136,10 +147,11 @@ QDict *dbdsp_snapshot(DB2010DspPeer *p)
+         if (p->config.mma_playback) {
+             DB2010AudioRuntime *a = &p->state.audio;
+             qdict_put_bool(r, "audio_playback_modeled", true);
+-            qdict_put_str(r, "audio_processing", a->source_codec == 1 ?
++            qdict_put_str(r, "audio_processing", a->source_codec == 5 ?
++                          "host-opencore-amrnb-mode0-virtual-clock" : a->source_codec == 1 ?
+                           "host-fixed-faad2-aac-lc-mode0-virtual-clock" :
+                           "host-scalar-minimp3-layer3-mode0-virtual-clock");
+-            qdict_put_str(r, "audio_source_codec", a->source_codec == 1 ? "aac-lc" : "layer3");
++            qdict_put_str(r, "audio_source_codec", a->source_codec == 5 ? "amr-nb" : a->source_codec == 1 ? "aac-lc" : "layer3");
+             qdict_put_bool(r, "audio_aac_primed", a->aac.primed);
+             qdict_put_bool(r, "audio_underrun", a->underrun);
+             qdict_put_bool(r, "audio_underrun_notified", a->underrun_notified);
+@@ -350,7 +362,7 @@ const char *dsp_peer_submit_fault(DB2010FaLink *s)
                      return NULL;
                  }
                  if (!p->state.mma_configured || p->state.mma_mode != 3 ||
@@ -776,7 +967,7 @@ index 8b38516ea9..657ae4716b 100644
                      !p->state.ring4_buffered_words || p->state.audio.active || p->state.audio.completed) {
                      return "dsp_peer_audio_start_lifecycle_unmodeled";
                  }
-@@ -376,38 +387,31 @@ const char *dsp_peer_submit_fault(DB2010FaLink *s)
+@@ -376,38 +388,37 @@ const char *dsp_peer_submit_fault(DB2010FaLink *s)
                  /* Original startup request: format4/rate48000/stereo with the
                   * inherited synthetic zero-stage coefficient query. This is
                   * configuration acceptance, not codec or data consumption. */
@@ -829,15 +1020,22 @@ index 8b38516ea9..657ae4716b 100644
 -                    memcpy(setup, video, sizeof(setup));
 -                }
 -                if (count != ARRAY_SIZE(setup) ||
-+                if (!known ||
-                     memcmp(&m->words[1], setup, sizeof(setup))) {
+-                    memcmp(&m->words[1], setup, sizeof(setup))) {
++                /* AMR speech: 8 kHz mono goes out as it is, with three more words. */
++                const uint16_t amr_setup[] = {
++                    0x0e00, 0, 0, 5, m->words[5] == 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
++                    0xffff, 0xffff, 0xffff, 0, 0, 0xffff, 3, 1, 0, 0, 0xcc03, 18
++                };
++                bool amr = count == ARRAY_SIZE(amr_setup) && !memcmp(&m->words[1], amr_setup, sizeof(amr_setup));
++                if (!amr && (!known ||
++                    memcmp(&m->words[1], setup, sizeof(setup)))) {
 +                    fprintf(stderr, "W810 MMA SETUP count=%u:", count);
 +                    for (unsigned i = 1; i <= count; i++) { fprintf(stderr, " %04x", m->words[i]); }
 +                    fprintf(stderr, "\n");
                      return "dsp_peer_mma_setup_unmodeled";
                  }
                  if (p->state.mma_mode != 3 || !p->state.ring4_registered) {
-@@ -470,7 +474,7 @@ const char *dsp_peer_submit_fault(DB2010FaLink *s)
+@@ -470,7 +481,7 @@ const char *dsp_peer_submit_fault(DB2010FaLink *s)
                   * already-supported bulk ring prefill. It supplies source
                   * bytes only; consumption still waits for native mode0. */
                  if (!p->state.mma_configured ||
@@ -846,7 +1044,7 @@ index 8b38516ea9..657ae4716b 100644
                      (p->state.mma_mode != 3 && p->state.mma_mode != 0 &&
                       !(p->state.mma_mode == 2 && p->state.audio.paused)) || !p->state.ring4_registered ||
                      (p->state.audio.eof && !p->config.mma_drain) ||
-@@ -523,10 +527,10 @@ const char *dsp_peer_submit_fault(DB2010FaLink *s)
+@@ -523,10 +534,10 @@ const char *dsp_peer_submit_fault(DB2010FaLink *s)
          return "dsp_peer_midi_bank_unmodeled";
      }
      if (framed_dma && p->config.mma_mode && m->words[2] == 18) {
@@ -859,7 +1057,7 @@ index 8b38516ea9..657ae4716b 100644
              !p->state.mma_configured || p->state.mma_mode != 3 ||
              !p->state.ring4_registered ||
              p->state.audio.coefficient_ready || p->state.audio.active ||
-@@ -547,7 +551,7 @@ const char *dsp_peer_submit_fault(DB2010FaLink *s)
+@@ -547,7 +558,7 @@ const char *dsp_peer_submit_fault(DB2010FaLink *s)
                (p->state.mma_mode == 2 && p->state.audio.paused)))) || !p->state.ring4_registered) {
              return "dsp_peer_ring_data_lifecycle_unmodeled";
          }
@@ -868,7 +1066,7 @@ index 8b38516ea9..657ae4716b 100644
              return "dsp_peer_mma_coefficients_lifecycle_unmodeled";
          }
      }
-@@ -584,16 +588,18 @@ static const char *dbdsp_audio(DB2010DspPeer *p, unsigned logical,
+@@ -584,16 +595,18 @@ static const char *dbdsp_audio(DB2010DspPeer *p, unsigned logical,
          case 0x0906: expected = 12; break;
          case 0x0908: expected = 10; break;
          case 0x090c:
@@ -891,7 +1089,7 @@ index 8b38516ea9..657ae4716b 100644
                  if (taps != 128 && taps != 256) { return "dsp_peer_audio_taps_unmodeled"; }
                  expected = taps == 128 ? 288 : 544;
              }
-@@ -837,12 +843,12 @@ static void dbdsp_mailbox_complete(DB2010DspPeer *p, const DB2010DspEvent *e)
+@@ -837,12 +850,12 @@ static void dbdsp_mailbox_complete(DB2010DspPeer *p, const DB2010DspEvent *e)
                  p->state.phase = DBDSP_RX_WAIT;
                  p->state.mma_requests++;
                  if (p->config.mma_buffer) { p->state.mma_configured = true; }
@@ -903,13 +1101,13 @@ index 8b38516ea9..657ae4716b 100644
                  p->state.audio.source_channels = s->fa_mailbox.words[3] + 1;
 -                p->state.audio.source_codec = s->fa_mailbox.words[2] == 3 ? 1 : 0;
 -                p->state.audio.coefficient_ready = false;
-+                p->state.audio.source_codec = s->fa_mailbox.words[4] == 1 ? 1 : 0;
++                p->state.audio.source_codec = s->fa_mailbox.words[4] == 5 ? 5 : s->fa_mailbox.words[4] == 1 ? 1 : 0;
 +                /* Without a FIR stage there are no coefficients to wait for. */
 +                p->state.audio.coefficient_ready = audio_needs_fir(p) && !s->fa_mailbox.words[7];
              } else {
                  dbdsp_mma_mode(p, s->fa_mailbox.words[2], e->now);
                  if (p->config.mma_playback && p->state.mma_mode == 0) {
-@@ -1002,7 +1008,7 @@ static void dbdsp_transfer_complete(DB2010DspPeer *p, const DB2010DspEvent *e)
+@@ -1002,7 +1015,7 @@ static void dbdsp_transfer_complete(DB2010DspPeer *p, const DB2010DspEvent *e)
              1404, 1798, 607, -1383, -2506, -1531, 1128, 3414,
              3068, -410, -4818, -6262, -1716, 8576, 20625, 28706
          };
@@ -918,6 +1116,33 @@ index 8b38516ea9..657ae4716b 100644
          unsigned taps = video ? ARRAY_SIZE(video_coefficients) : ARRAY_SIZE(coefficients);
          unsigned bytes = video ? 128 : 96;
          const uint8_t *data = p->state.payload;
+@@ -1195,7 +1208,7 @@ static void dbdsp_audio_tick(DB2010DspPeer *p, DB2010FaLink *s, uint64_t now)
+         } else {
+             a->due = UINT64_MAX;
+             if (a->eof) { a->active = false; a->completed = true; }
+-            else if (a->source_codec == 1 && a->frames_decoded &&
++            else if (a->source_codec && a->frames_decoded &&
+                      !a->input_bytes && !p->state.ring4_buffered_words) {
+                 /* Actual starvation: all decoded PCM elapsed, no encoded
+                  * input and no source EOF. Native4488CB64 status1 changes
+@@ -1207,7 +1220,7 @@ static void dbdsp_audio_tick(DB2010DspPeer *p, DB2010FaLink *s, uint64_t now)
+     }
+     /* A checkpoint16 continuation may already be waiting in this exact
+      * starvation state, before its underrun notification was implemented. */
+-    if (a->source_codec == 1 && a->active && a->frames_decoded &&
++    if (a->source_codec && a->active && a->frames_decoded &&
+         a->due == UINT64_MAX && !a->pcm_frames && !a->input_bytes &&
+         !p->state.ring4_buffered_words && !a->eof) {
+         a->active = false; a->underrun = true; a->underrun_notified = false;
+@@ -1298,7 +1311,7 @@ int64_t dbdsp_deadline(DB2010DspPeer *p)
+              (a->underrun && !a->underrun_notified))) {
+             due = 0;
+         }
+-        if (a->source_codec == 1 && a->active && a->frames_decoded &&
++        if (a->source_codec && a->active && a->frames_decoded &&
+             a->due == UINT64_MAX && !a->pcm_frames && !a->input_bytes &&
+             !p->state.ring4_buffered_words && !a->eof) { due = 0; }
+     }
 diff --git a/hw/arm/db2010-edsp.c b/hw/arm/db2010-edsp.c
 new file mode 100644
 index 0000000000..d5d5cb7390
@@ -2128,14 +2353,16 @@ index 3e12724eb7..e51bfaba01 100644
  
  const char *dbpanel_packet(DB2010Panel *p, DB2010Pdi *bus);
 diff --git a/hw/arm/db2010-pdi.c b/hw/arm/db2010-pdi.c
-index bbfbc01ee0..46a2ced240 100644
+index bbfbc01ee0..233cc22d99 100644
 --- a/hw/arm/db2010-pdi.c
 +++ b/hw/arm/db2010-pdi.c
-@@ -61,7 +61,26 @@ static const char *dbpdi_dma_program(DB2010Pdi *p, unsigned *packet_size, unsign
+@@ -61,7 +61,28 @@ static const char *dbpdi_dma_program(DB2010Pdi *p, unsigned *packet_size, unsign
          0x17,0x88,0,0,0x17,0x60,0x15,1,0x17,0xe0,0x17,0xe8,0x1f,0,0x1f,0x0d
      };
      unsigned slot = p->state.selector & 255;
-+    if (p->config.w810_cold_latches) {
++    static unsigned printed; /* one line per frame would fill the log */
++    if (p->config.w810_cold_latches && printed < 16) {
++        printed++;
 +        fprintf(stderr,"W810 DMA selector=%08x config=%08x control=%08x mask=%08x program=",p->state.selector,p->state.config,p->state.control,p->state.mask);
 +        for (unsigned j=0;j<26;j++) fprintf(stderr,"%08x,",p->state.program[j]);
 +        fprintf(stderr," data="); for (unsigned j=0;j<6;j++) fprintf(stderr,"%08x,",p->state.data[j]); fprintf(stderr,"\n");
@@ -2158,7 +2385,7 @@ index bbfbc01ee0..46a2ced240 100644
      for (unsigned i = 0; i < sizeof(dma); i++) {
          unsigned j = slot + i, byte = (p->state.program[j / 4] >> (8 * (j % 4))) & 255;
          if (i != 24 && i != 25 && i != 28 && i != 29 && byte != dma[i]) {
-@@ -272,4 +291,7 @@ const char *dbpdi_access(DB2010Pdi *p, uint32_t address,
+@@ -272,4 +293,7 @@ const char *dbpdi_access(DB2010Pdi *p, uint32_t address,
  void dbpdi_reset(DB2010Pdi *d)
  {
      d->state = (DB2010PdiRuntime){0};
@@ -3175,7 +3402,7 @@ index 231a137618..42d0747feb 100644
                      .maximum = 255, .fault = "uart_access_unmodeled"}}),
          DB_REG(0x2c, .alignment = 2,
 diff --git a/hw/arm/db2010-time.c b/hw/arm/db2010-time.c
-index f9bb57e69e..a46d955561 100644
+index f9bb57e69e..5a9f17aefd 100644
 --- a/hw/arm/db2010-time.c
 +++ b/hw/arm/db2010-time.c
 @@ -38,7 +38,10 @@ static int64_t display_due(void *opaque)
@@ -3185,7 +3412,7 @@ index f9bb57e69e..a46d955561 100644
 -        d->pdi.state.dma_armed && !d->display_completed) { due = d->display_due; }
 +        d->pdi.state.dma_armed && !d->display_completed) {
 +        /* display_active catches up burst by burst; completion time is exact. */
-+        due = d->display_due + 64 * (MIN(MAX(d->pdi.state.dma_bytes / 16, 1), 256) - 1);
++        due = d->display_due + DB2010_DISPLAY_BURST_NS * (MIN(MAX(d->pdi.state.dma_bytes / 16, 1), 256) - 1);
 +    }
      if (d->pdi.state.busy_until > db2010_virtual_ns()) {
          due = due < 0 ? d->pdi.state.busy_until : MIN(due, d->pdi.state.busy_until);
@@ -3427,10 +3654,14 @@ index b60c4879e8..8fc4955173 100644
          fault = dsp_peer_submit_fault(s);
          if (fault) { return fault; }
 diff --git a/hw/arm/meson.build b/hw/arm/meson.build
-index a5382b3cb6..b34a6a70e0 100644
+index a5382b3cb6..039c2317cb 100644
 --- a/hw/arm/meson.build
 +++ b/hw/arm/meson.build
-@@ -4,6 +4,7 @@ arm_common_ss.add(when: 'CONFIG_DB2010', if_true: db2010_aac_dependency)
+@@ -1,9 +1,11 @@
+ arm_common_ss = ss.source_set()
+ subdir('db2010-faad2')
+ arm_common_ss.add(when: 'CONFIG_DB2010', if_true: db2010_aac_dependency)
++arm_common_ss.add(when: 'CONFIG_DB2010', if_true: dependency('opencore-amrnb'))
  arm_common_ss.add(when: 'CONFIG_DB2010', if_true: files(
    'db2010.c',
    'db2010-cpu.c',
@@ -3438,7 +3669,7 @@ index a5382b3cb6..b34a6a70e0 100644
    'db2010-checkpoint.c',
    'db2010-time.c',
    'db2010-clock.c',
-@@ -16,6 +17,7 @@ arm_common_ss.add(when: 'CONFIG_DB2010', if_true: files(
+@@ -16,6 +18,7 @@ arm_common_ss.add(when: 'CONFIG_DB2010', if_true: files(
    'db2010-bus-wiring.c',
    'db2010-simple.c',
    'db2010-keypad.c',
@@ -3446,3 +3677,11 @@ index a5382b3cb6..b34a6a70e0 100644
    'db2010-sim-card.c',
    'db2010-simif.c',
    'db2010-register-bank.c',
+@@ -23,6 +26,7 @@ arm_common_ss.add(when: 'CONFIG_DB2010', if_true: files(
+   'db2010-dma.c',
+   'db2010-dsp-peer.c',
+   'db2010-audio-codec.c',
++  'db2010-amr.c',
+   'db2010-audio-resample.c',
+   'db2010-audio-samples.c',
+   'db2010-audio-output.c',

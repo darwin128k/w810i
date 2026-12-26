@@ -18,6 +18,9 @@ C · QEMU · Meson · Windows and Linux
 <img src="docs/images/video.png" width="180" alt="Built-in demo video playing">
 <img src="docs/images/files.png" width="180" alt="File manager">
 <img src="docs/images/settings.png" width="180" alt="Sound settings">
+<img src="docs/images/standby.png" width="180" alt="Standby screen">
+<img src="docs/images/shortcuts.png" width="180" alt="Activity menu with shortcuts">
+<img src="docs/images/game.png" width="180" alt="Java game running">
 
 [What works](#what-works) · [How it works](#how-it-works) · [The road here](#the-road-here) · [Build](#build) · [Run](#run)
 
@@ -28,8 +31,8 @@ C · QEMU · Meson · Windows and Linux
 | | |
 | --- | --- |
 | **Phone** | Start-up menu, setup wizard, standby screen, main menu, settings, file manager, Java games |
-| **Sound** | Walkman, ringtones, MP3, AAC from 16 to 48 kHz |
-| **Video** | Built-in and your own clips, silent or with AAC sound |
+| **Sound** | Walkman, ringtones, MP3, AAC from 16 to 48 kHz, AMR voice recordings |
+| **Video** | Built-in and your own clips, silent or with AAC or AMR sound |
 | **Memory card** | Memory Stick PRO, 16 MB to 2 GB, an ordinary FAT16 image you can copy files to |
 | **Controls** | Click the keys on the phone, click items on its screen, or use the keyboard |
 | **Saving** | Phone memory is written when you close the window |
@@ -37,7 +40,6 @@ C · QEMU · Meson · Windows and Linux
 Not there yet:
 
 - **No network.** The phone runs without a SIM card, so there are no calls, messages or internet.
-- **AMR sound** is not decoded. A clip or recording with AMR speech stops the emulator, and the reason is shown under the keypad.
 - **USB is always plugged in**, so the phone asks for the USB mode at every start. Choose *Phone mode*.
 
 ## How it works
@@ -87,6 +89,7 @@ chip platform made for a sibling phone, the W800. Getting from there to a workin
 | No memory card | The controller was rebuilt from the firmware's own driver |
 | Music stuttered | Each sound packet was timed from a late wake-up, so the delays added up |
 | Video stopped the phone | Video sets up sound a little differently, and one filter length was read as 32 bits instead of 16 |
+| Java games lagged behind the keys | Screen transfers were almost instant, so a game drew about 200 frames a second and the PC fell further and further behind |
 
 Some answers are still assumptions rather than measurements of a real phone, such as the replies of
 the security block and the exact processor speed.
@@ -101,7 +104,7 @@ and started inside WSL (Ubuntu-24.04, user root), while the window is a normal W
 To build the emulator, install these packages on Linux or in WSL:
 
 ```sh
-apt install git build-essential cmake ninja-build python3 python3-venv pkg-config flex bison libglib2.0-dev zlib1g-dev
+apt install git build-essential cmake ninja-build python3 python3-venv pkg-config flex bison libglib2.0-dev zlib1g-dev libopencore-amrnb-dev
 ```
 
 Python is needed only by QEMU's own build system.

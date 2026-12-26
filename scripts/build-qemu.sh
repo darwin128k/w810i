@@ -16,6 +16,7 @@ base=60db24c5ce984972a8d57a17ba61edafd08e09a2
 for tool in git ninja python3 pkg-config flex bison cc; do
     command -v "$tool" >/dev/null || { echo "нет программы $tool, список пакетов — в README.md"; exit 1; }
 done
+pkg-config --exists opencore-amrnb || { echo "нет пакета libopencore-amrnb-dev, список пакетов — в README.md"; exit 1; }
 if [ ! -d "$src/.git" ]; then
     git init -q "$src"
     git -C "$src" remote add origin "$url"
