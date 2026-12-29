@@ -1,0 +1,125 @@
+diff --git a/hw/arm/db2010-checkpoint.c b/hw/arm/db2010-checkpoint.c
+index 86300a7..52c55b1 100644
+--- a/hw/arm/db2010-checkpoint.c
++++ b/hw/arm/db2010-checkpoint.c
+@@ -194,7 +194,7 @@ static bool cp_fa(Checkpoint *c, DB2010FaTransfer *f)
+ static bool cp_machine(Checkpoint *c, DB2010MachineState *s)
+ {
+     /* Research-only fixture cannot be checkpointed/resumed as a normal phone. */
+-    if (s->w810_kgen4_trace) { return false; }
++    if (s->w810_kgen4_trace || s->native_mmu) { return false; }
+     if (!cp_equal32(c, 0x44424350)) { return false; }
+     c->version = CHECKPOINT_VERSION;
+     CP_U32(c->version);
+diff --git a/hw/arm/db2010-config.c b/hw/arm/db2010-config.c
+index 23b7862..4842a9a 100644
+--- a/hw/arm/db2010-config.c
++++ b/hw/arm/db2010-config.c
+@@ -274,6 +274,32 @@ void load_state(DB2010MachineState *s)
+         qdict_get_bool(state, "research_guards") != s->research_guards) {
+         error_report("db2010: prepared research guard mode differs from machine property"); exit(EXIT_FAILURE);
+     }
++    if (qdict_haskey(state, "mmu_profile")) {
++        const char *profile = qdict_get_try_str(state, "mmu_profile");
++        if (!profile || strcmp(profile, "native-arm926")) {
++            error_report("db2010: unsupported MMU profile");
++            exit(EXIT_FAILURE);
++        }
++        /* This profile is a separate firmware-free experiment, not a way to
++         * bypass native firmware research or checkpoint contracts. */
++        static const char * const incompatible[] = {
++            "nor_model", "nand", "section_table", "section_table_update_policy",
++            "region_registers", "synthetic_etx", "synthetic_kgen",
++            "synthetic_sha", "dtcm_reset_record", "w810_kgen4_trace",
++            "checkpoint_model_identity", "checkpoint_tcm", "xram_mirror_16m"
++        };
++        if (s->research_guards) {
++            error_report("db2010: native MMU requires research-guards=off");
++            exit(EXIT_FAILURE);
++        }
++        for (unsigned j = 0; j < ARRAY_SIZE(incompatible); j++) {
++            if (qdict_haskey(state, incompatible[j])) {
++                error_report("db2010: native MMU is incompatible with %s", incompatible[j]);
++                exit(EXIT_FAILURE);
++            }
++        }
++        s->native_mmu = true;
++    }
+     s->entry = input_uint(state, "entry", UINT32_MAX);
+     s->cpsr = input_uint(state, "cpsr", UINT32_MAX);
+     s->sctlr = input_uint(state, "sctlr", UINT32_MAX);
+@@ -1076,6 +1102,17 @@ void load_state(DB2010MachineState *s)
+         error_report("db2010: unsupported prepared CPU/region state");
+         exit(EXIT_FAILURE);
+     }
++    if (s->native_mmu) {
++        QDict *ram = qlist_size(regions) == 1
++            ? qobject_to(QDict, qlist_entry_obj(qlist_first(regions))) : NULL;
++        if (!ram || input_uint(ram, "address", UINT32_MAX) != 0x4c000000 ||
++            input_uint(ram, "size", UINT32_MAX) != 0x1000000 ||
++            qdict_get_try_bool(ram, "readonly", false) ||
++            s->entry < 0x4c000000 || s->entry >= 0x4d000000) {
++            error_report("db2010: native MMU requires only writable W810 external RAM");
++            exit(EXIT_FAILURE);
++        }
++    }
+     QLIST_FOREACH_ENTRY(ranges, entry) {
+         QDict *range = qobject_to(QDict, qlist_entry_obj(entry));
+         DB2010Interval value;
+diff --git a/hw/arm/db2010-cpu.c b/hw/arm/db2010-cpu.c
+index 09d2bd4..0679ada 100644
+--- a/hw/arm/db2010-cpu.c
++++ b/hw/arm/db2010-cpu.c
+@@ -152,6 +152,13 @@ void db2010_cpu_service(DB2010MachineState *s, CPUARMState *env,
+     }
+ }
+ 
++/* Native ARM926 TTBR is a 16 KiB first-level table in modeled external RAM.
++ * QEMU's CPU, not the board profile, walks descriptors and enforces AP/domain. */
++static bool native_root_valid(uint64_t root)
++{
++    return !(root & 0x3fff) && root >= 0x4c000000 && root <= 0x4d000000 - 0x4000;
++}
++
+ void db2010_cpu_control(DB2010MachineState *s, CPUARMState *env,
+                         uint32_t pc, unsigned size, uint32_t insn)
+ {
+@@ -171,6 +178,14 @@ void db2010_cpu_control(DB2010MachineState *s, CPUARMState *env,
+             (rd == 15 || env->regs[rd] != 0)) {
+             db2010_stop(s, "section_table_cpu_mapping_unmodeled", pc, size);
+         }
++        if (s->native_mmu) {
++            bool writing_ttbr = executing && (insn & 0x0fff0fff) == 0x0e020f10;
++            if ((writing_ttbr && (rd == 15 || !native_root_valid(env->regs[rd]))) ||
++                ((enabling || mmu) && !native_root_valid(env->cp15.ttbr0_ns))) {
++                db2010_stop(s, "native_mmu_root_outside_ram", pc, size);
++            }
++            return;
++        }
+         if (enabling || mmu) {
+             if (!s->region_controller->has_section_table) {
+                 db2010_stop(s, "region_translation_table_unmodeled", pc, size);
+diff --git a/hw/arm/db2010-internal.h b/hw/arm/db2010-internal.h
+index 8aa6cee..a5cbb1d 100644
+--- a/hw/arm/db2010-internal.h
++++ b/hw/arm/db2010-internal.h
+@@ -90,6 +90,7 @@ struct DB2010MachineState {
+     DB2010TimerLink timer_link;
+     ARMCPU *cpu;
+     bool research_guards;
++    bool native_mmu; /* Explicit firmware-free native ARM926 translation profile. */
+     ARMBoardHooks cpu_hooks;
+     ARMResearchHooks hooks;
+     MemoryRegion untranslated_backing;
+diff --git a/hw/arm/db2010-observe.c b/hw/arm/db2010-observe.c
+index 5e181a9..8c9ddb3 100644
+--- a/hw/arm/db2010-observe.c
++++ b/hw/arm/db2010-observe.c
+@@ -35,6 +35,7 @@ char *get_progress(Object *obj, Error **errp)
+         run_on_cpu(CPU(s->cpu), collect_progress, RUN_ON_CPU_HOST_PTR(&p));
+     }
+     qdict_put_bool(progress, "research_guards", s->research_guards);
++    if (s->native_mmu) { qdict_put_str(progress, "mmu_profile", "native-arm926"); }
+     qdict_put_str(progress, "counter_kind", s->research_guards ? "research-observations" : "qemu-icount");
+     qdict_put_int(progress, "observations", p.observations);
+     qdict_put_int(progress, "virtual_ns", p.virtual_ns);

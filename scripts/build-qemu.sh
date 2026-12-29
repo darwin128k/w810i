@@ -4,12 +4,26 @@
 #   W810_WORK      рабочая папка (по умолчанию /root/w810/work)
 #   W810_QEMU_SRC  куда скачать исходники (по умолчанию рядом с рабочей: ../qemu-w810i)
 #   JOBS           число потоков сборки
+#   W810_QEMU_PROFILE  firmware (по умолчанию) или cnor (отдельный native-MMU)
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
-work=${W810_WORK:-/root/w810/work}
-src=${W810_QEMU_SRC:-$(dirname "$work")/qemu-w810i}
+profile=${W810_QEMU_PROFILE:-firmware}
+case "$profile" in
+    firmware)
+        work=${W810_WORK:-/root/w810/work}
+        src=${W810_QEMU_SRC:-$(dirname "$work")/qemu-w810i}
+        executable=qemu-ea031
+        ;;
+    cnor)
+        work=${W810_WORK:-/root/w810/cnor-work}
+        src=${W810_QEMU_SRC:-$(dirname "$work")/qemu-cnor}
+        executable=qemu-cnor
+        ;;
+    *) echo "неизвестный W810_QEMU_PROFILE: $profile"; exit 1 ;;
+esac
 patch=$root/qemu/db2010-w810.patch
+cnor_patch=$root/qemu/db2010-cnor.patch
 url=https://github.com/danylokos/qemu-db2010.git
 base=60db24c5ce984972a8d57a17ba61edafd08e09a2
 
@@ -24,6 +38,9 @@ fi
 cd "$src"
 # Каждая сборка начинается с чистой основы. Свои правки в этой папке не потеряются молча.
 sum=$(sha256sum "$patch" | cut -d' ' -f1)
+if [ "$profile" = cnor ]; then
+    sum=$(sha256sum "$patch" "$cnor_patch" | sha256sum | cut -d' ' -f1)
+fi
 if [ "$(cat .git/w810i-patch 2>/dev/null)" != "$sum" ]; then
     if git rev-parse -q --verify HEAD >/dev/null; then
         [ -z "$(git status --porcelain --untracked-files=no)" ] || [ -f .git/w810i-patch ] ||
@@ -33,6 +50,9 @@ if [ "$(cat .git/w810i-patch 2>/dev/null)" != "$sum" ]; then
     git cat-file -e "$base^{commit}" 2>/dev/null || git fetch -q --depth 1 origin "$base"
     git checkout -q --detach "$base"
     git apply --whitespace=nowarn "$patch"
+    if [ "$profile" = cnor ]; then
+        git apply --whitespace=nowarn "$cnor_patch"
+    fi
     echo "$sum" > .git/w810i-patch
 fi
 mkdir -p build "$work"
@@ -42,9 +62,11 @@ cd build
     --disable-slirp --disable-curses --disable-gtk --disable-sdl --disable-opengl --disable-vnc \
     --disable-capstone --disable-virglrenderer --disable-linux-aio --disable-libnfs --disable-libiscsi
 ninja -j "${JOBS:-$(nproc)}" qemu-system-arm
-if [ -f "$work/qemu-ea031" ] && ! cmp -s qemu-system-arm "$work/qemu-ea031"; then
-    mv "$work/qemu-ea031" "$work/qemu-ea031.old"
+if [ -f "$work/$executable" ] && ! cmp -s qemu-system-arm "$work/$executable"; then
+    mv "$work/$executable" "$work/$executable.old"
 fi
-cp qemu-system-arm "$work/qemu-ea031"
-[ -f "$work/radio.txt" ] || cp "$root/profiles/radio.txt" "$work/" # станции FM-радио, список можно править
-echo "готово: $work/qemu-ea031"
+cp qemu-system-arm "$work/$executable"
+if [ "$profile" = firmware ]; then
+    [ -f "$work/radio.txt" ] || cp "$root/profiles/radio.txt" "$work/" # станции FM-радио
+fi
+echo "готово: $work/$executable"

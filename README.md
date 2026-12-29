@@ -288,3 +288,35 @@ Details and terms are in [licenses/README.md](licenses/README.md).
 
 Sony Ericsson and Walkman are trademarks of their owners. This is an independent
 project, not connected with them, and it contains no firmware.
+
+## CNOR native-MMU model (separate experiment)
+
+The optional `cnor` build profile applies `qemu/db2010-cnor.patch` **after**
+the existing W810i patch. It creates a separate QEMU program and source
+directory. The default firmware build and prepared-state format still use
+the original fixed section-table checks, without the overlay.
+
+```sh
+W810_QEMU_PROFILE=cnor W810_WORK="$PWD/cnor-model" \
+    W810_QEMU_SRC="$PWD/qemu-cnor" bash scripts/build-qemu.sh
+bash scripts/check-cnor-mmu.sh "$PWD/cnor-model/qemu-cnor"
+```
+
+The overlay enables native ARM926 page-table walks only when a firmware-free
+prepared state explicitly selects `"mmu_profile": "native-arm926"`,
+`research-guards=off`, and exactly one writable 16 MiB external RAM region
+at 0x4c000000. The first-level TTBR must be 16 KiB aligned within that RAM.
+The ordinary firmware section-table generator/checks remain unchanged.
+QEMU's ARM CPU performs translations, permission faults and exception
+delivery. The new mode keeps DB2010 MMIO validation and the constraints on
+little-endian operation and FCSE; device access is identity-mapped by CNOR.
+The native-MMU profile rejects firmware-specific section tables, ROM service
+substitutions, NOR/NAND model inputs and saved-phone checkpoint state.
+
+The boundary checks use only their own tiny assembly payloads: default mode
+still rejects a non-firmware MMU, the native mode rejects a root outside RAM,
+and invalid/incompatible profile states must fail explicitly. The positive
+integration test is the [CNOR DB2010 smoke target](https://github.com/darwin128k/cnor),
+which boots protected processes, handles faults and performs real timer-driven
+user preemption. The existing synthetic KGEN regression tests also pass.
+No original firmware or Boot ROM is included or required for these checks.
