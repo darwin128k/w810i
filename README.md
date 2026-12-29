@@ -302,6 +302,27 @@ W810_QEMU_PROFILE=cnor W810_WORK="$PWD/cnor-model" \
 bash scripts/check-cnor-mmu.sh "$PWD/cnor-model/qemu-cnor"
 ```
 
+This branch pins the independently developed CNOR kernel as a Git submodule
+under `subprojects/cnor`. Clone only that submodule to build the new system;
+the LH submodule and the original firmware launcher are not needed for this
+experiment.
+
+```sh
+git clone --branch cnor --no-recurse-submodules https://github.com/darwin128k/w810i.git
+cd w810i
+git submodule update --init subprojects/cnor
+W810_QEMU_PROFILE=cnor W810_WORK="$PWD/cnor-model" \
+    W810_QEMU_SRC="$PWD/qemu-cnor" bash scripts/build-qemu.sh
+cmake -S subprojects/cnor -B build-cnor \
+    -DCMAKE_TOOLCHAIN_FILE="$PWD/subprojects/cnor/cmake/toolchains/arm926.cmake" \
+    -DCNOR_BUILD_ARM_DB2010=ON -DBUILD_TESTING=OFF \
+    -DCNOR_DB2010_QEMU_EXECUTABLE="$PWD/cnor-model/qemu-cnor"
+cmake --build build-cnor --target cnor_db2010_smoke
+```
+
+The Git link records the tested kernel revision, rather than automatically
+following its main branch. Update it explicitly when validating a new kernel.
+
 The overlay enables native ARM926 page-table walks only when a firmware-free
 prepared state explicitly selects `"mmu_profile": "native-arm926"`,
 `research-guards=off`, and exactly one writable 16 MiB external RAM region
