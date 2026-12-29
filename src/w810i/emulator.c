@@ -72,7 +72,49 @@ static bool fail(Emulator *e, Message text, const char *detail)
 }
 
 /* ---- профиль ---- */
-char *emulator_live_profile(const char *json, int shift, const char *card, int card_mb, const Restart *start)
+#define BOOTROM_BASE UINT64_C(0xffff0000)
+#define BOOTROM_SIZE UINT64_C(0x4000)
+/* Hash of the independently supplied, tested 16 KiB dump; no ROM bytes in the repository. */
+#define BOOTROM_SHA256 "0e7576685c4e08e3d0904b67f2ceec32c7fa5acc191f417ba40fd317bdf39b7b"
+
+static bool add_bootrom(Json *prof, const char *path)
+{
+    Json *regions = json_get(prof, "regions"), *ranges = json_get(prof, "executable_ranges");
+    if (*path != '/' || !json_is(regions, lh_web_json_kind_array) || !json_is(ranges, lh_web_json_kind_array) ||
+        lh_web_json_node_get_size(regions) >= 16 || lh_web_json_node_get_size(ranges) >= 16) { return false; }
+    /* Do not silently replace memory or extend existing executable ranges. */
+    for (Json *r = lh_web_json_node_get_first_mut(regions); r; r = lh_web_json_node_get_next_mut(regions, r)) {
+        uint64_t base = lh_web_json_node_get_uint_or(json_get(r, "address"), UINT64_MAX);
+        uint64_t size = lh_web_json_node_get_uint_or(json_get(r, "size"), 0);
+        if (base > UINT32_MAX || !size || size > (UINT64_C(1) << 32) - base ||
+            (base < BOOTROM_BASE + BOOTROM_SIZE && base + size > BOOTROM_BASE)) { return false; }
+    }
+    for (Json *r = lh_web_json_node_get_first_mut(ranges); r; r = lh_web_json_node_get_next_mut(ranges, r)) {
+        uint64_t base = lh_web_json_node_get_uint_or(json_get(r, "start"), UINT64_MAX);
+        uint64_t end = lh_web_json_node_get_uint_or(json_get(r, "end"), 0);
+        if (base > UINT32_MAX || end <= base || end > (UINT64_C(1) << 32) ||
+            (base < BOOTROM_BASE + BOOTROM_SIZE && end > BOOTROM_BASE)) { return false; }
+    }
+    Json *region = json_object(), *seed = json_object(), *range = json_object();
+    json_put_text(region, "name", "db2010.bootrom");
+    lh_web_json_node_set_uint(json_put(region, "address"), BOOTROM_BASE);
+    lh_web_json_node_set_uint(json_put(region, "size"), BOOTROM_SIZE);
+    lh_web_json_node_set_bool(json_put(region, "readonly"), true);
+    Json *seeds = json_put(region, "seeds");
+    lh_web_json_node_set_array(seeds);
+    lh_web_json_node_set_uint(json_put(seed, "address"), BOOTROM_BASE);
+    json_put_text(seed, "file", path);
+    lh_web_json_node_push_back(seeds, seed);
+    lh_web_json_node_push_back(regions, region);
+    lh_web_json_node_set_uint(json_put(range, "start"), BOOTROM_BASE);
+    lh_web_json_node_set_uint(json_put(range, "end"), BOOTROM_BASE + BOOTROM_SIZE);
+    lh_web_json_node_push_back(ranges, range);
+    /* Native ARM reads the real code; do not intercept these three entry points. */
+    json_remove(prof, "synthetic_kgen");
+    return true;
+}
+
+char *emulator_live_profile(const char *json, int shift, const char *card, int card_mb, const Restart *start, const char *bootrom)
 {
     Json *prof = json_parse(json), *timebase = json_get(prof, "timebase");
     if (!json_is(timebase, lh_web_json_kind_object)) { json_free(prof); return NULL; }
@@ -105,6 +147,7 @@ char *emulator_live_profile(const char *json, int shift, const char *card, int c
             lh_web_json_node_push_back(json_get(r, "seeds"), seed);
         }
     }
+    if (bootrom && !add_bootrom(prof, bootrom)) { json_free(prof); return NULL; }
     char *text = json_print(prof, 0);
     json_free(prof);
     return text;
@@ -366,7 +409,18 @@ static bool boot(Emulator *e)
     if (!stored) { return fail(e, MSG_NO_PHONE, NULL); }
     char card[400];
     snprintf(card, sizeof(card), "%s/cards/%s.img", c->work, c->variant);
-    char *live = emulator_live_profile(stored, c->shift, c->card_mb ? card : NULL, c->card_mb, &c->start);
+    if (c->bootrom) {
+        char *valid = c->bootrom[0] == '/' ? shell(e,
+            "[ -f \"$1\" ] && [ \"$(wc -c < \"$1\")\" -eq 16384 ] && "
+            "[ \"$(sha256sum < \"$1\" | cut -d' ' -f1)\" = \"$2\" ] && printf ok",
+            c->bootrom, BOOTROM_SHA256, NULL) : NULL;
+        if (!valid || strcmp(valid, "ok")) {
+            free(valid); free(stored);
+            return fail(e, MSG_BAD_PROFILE, "Boot ROM: expected tested 16 KiB DB2010 dump (absolute Linux/WSL path)");
+        }
+        free(valid);
+    }
+    char *live = emulator_live_profile(stored, c->shift, c->card_mb ? card : NULL, c->card_mb, &c->start, c->bootrom);
     free(stored);
     if (!live) { return fail(e, MSG_BAD_PROFILE, NULL); }
     char *port = shell(e, "[ -z \"$1\" ] || { printf '\\1\\0\\0\\0' > " WARM_FILE "; modprobe -a vhci-hcd usb-storage 2>/dev/null; "

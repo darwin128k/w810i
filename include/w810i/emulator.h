@@ -19,6 +19,7 @@ typedef struct EmulatorConfig {
     const char *distro;  /* дистрибутив WSL; вне Windows не нужен */
     const char *qemu;    /* имя программы в work */
     const char *log;     /* журнал QEMU */
+    const char *bootrom; /* необязательный проверенный Boot ROM, путь внутри Linux/WSL */
     int shift;           /* команда процессора телефона длится 2^shift нс */
     int card_mb;         /* размер новой карты памяти; 0 — без карты */
     bool mute;
@@ -55,7 +56,7 @@ void emulator_stop(Emulator *e);
 
 /* Для проверок. */
 /* card — файл карты или NULL */
-char *emulator_live_profile(const char *json, int shift, const char *card, int card_mb, const Restart *start);
+char *emulator_live_profile(const char *json, int shift, const char *card, int card_mb, const Restart *start, const char *bootrom);
 int emulator_read_stations(const char *text, int *khz, int limit);
 bool emulator_decode_frame(const char *hex, uint32_t *pixels);
 bool emulator_decode_language(const char *dump, char code[3]);

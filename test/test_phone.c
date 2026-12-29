@@ -235,7 +235,7 @@ int main(int argc, char **argv)
 
     char *live = emulator_live_profile("{\"entry\":4276123456,\"instruction_limit\":8000000000,\"record_diagnostics\":true,"
         "\"dtcm_reset_record\":{\"size\":28},\"regions\":[{\"address\":1,\"seeds\":[]},{\"address\":1275068416,\"seeds\":[]}],"
-        "\"timebase\":{\"profile\":\"x\",\"icount_shift\":6},\"a\":{\"latency_ns\":128},\"b\":{\"latency_ns\":500}}", 3, "/c.img", 64, &restart_for_files);
+        "\"timebase\":{\"profile\":\"x\",\"icount_shift\":6},\"a\":{\"latency_ns\":128},\"b\":{\"latency_ns\":500}}", 3, "/c.img", 64, &restart_for_files, NULL);
     Json *j = json_parse(live);
     CHECK(live && strstr(live, "\"entry\":4276123456") && !strstr(live, "instruction_limit"));
     CHECK(live && strstr(live, "\"icount_shift\":3") && strstr(live, "\"latency_ns\":16") && strstr(live, "\"latency_ns\":500"));
@@ -246,7 +246,19 @@ int main(int argc, char **argv)
     CHECK(live && strstr(live, "{\"address\":1275068416,\"seeds\":[{\"file\":\"input/warm.bin\",\"address\":1278109416}]}"));
     json_free(j);
     free(live);
-    CHECK(!emulator_live_profile("{oops", 3, NULL, 0, &(Restart){0}));
+    CHECK(!emulator_live_profile("{oops", 3, NULL, 0, &(Restart){0}, NULL));
+    const char *rom_profile = "{\"timebase\":{},\"regions\":[{\"address\":4096,\"size\":4096,\"seeds\":[]}],"
+        "\"executable_ranges\":[{\"start\":4096,\"end\":8192}],\"synthetic_kgen\":{\"profile\":\"sha1-le92-init-update-final-8040\"}}";
+    live = emulator_live_profile(rom_profile, 3, NULL, 0, &(Restart){0}, NULL);
+    CHECK(live && strstr(live, "synthetic_kgen") && !strstr(live, "db2010.bootrom")); free(live);
+    live = emulator_live_profile(rom_profile, 3, NULL, 0, &(Restart){0}, "/tmp/private rom.raw");
+    CHECK(live && !strstr(live, "synthetic_kgen") && strstr(live, "db2010.bootrom") &&
+          strstr(live, "\"address\":4294901760") && strstr(live, "\"size\":16384") &&
+          strstr(live, "\"readonly\":true") && strstr(live, "\"end\":4294918144") && strstr(live, "/tmp/private rom.raw"));
+    CHECK(!emulator_live_profile(live, 3, NULL, 0, &(Restart){0}, "/tmp/second.raw")); free(live);
+    CHECK(!emulator_live_profile(rom_profile, 3, NULL, 0, &(Restart){0}, "relative.raw"));
+    CHECK(!emulator_live_profile("{\"timebase\":{},\"regions\":[],\"executable_ranges\":[{\"start\":4294901760,\"end\":4294918144}]}",
+                                 3, NULL, 0, &(Restart){0}, "/tmp/rom.raw"));
 
     check_messages();
     check_json();

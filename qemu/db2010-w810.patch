@@ -572,7 +572,7 @@ index 94b9a7f..138db9f 100644
  const DB2010RegMap *db2010_startup_map(void);
  const DB2010RegMap *db2010_uart_map(void);
 diff --git a/hw/arm/db2010-config.c b/hw/arm/db2010-config.c
-index 053caee..d4d385f 100644
+index 053caee..23b7862 100644
 --- a/hw/arm/db2010-config.c
 +++ b/hw/arm/db2010-config.c
 @@ -113,7 +113,7 @@ void load_register_contracts(DB2010MachineState *s, QDict *state)
@@ -787,10 +787,14 @@ index 053caee..d4d385f 100644
          declare_mmio_page(s, 0xfb010000);
      }
      if (qdict_haskey(state, "timer_irq")) {
-@@ -1068,6 +1144,21 @@ void load_state(DB2010MachineState *s)
+@@ -1067,6 +1143,24 @@ void load_state(DB2010MachineState *s)
+         }
          r->initial = g_memdup2(memory_region_get_ram_ptr(r->mr), r->size);
          r->initial_known = g_memdup2(r->known, r->size);
-     }
++        if (r->readonly && !(s->has_nor && r->base == DBNOR_BASE)) {
++            memory_region_set_readonly(r->mr, true);
++        }
++    }
 +    if (qdict_get_try_bool(state, "xram_mirror_16m", false)) {
 +        /* Experimental W810 RAM-size probe alias, not additional physical RAM. */
 +        DB2010Region *target = find_region(s, 0x4c000000, 0x1000000);
@@ -805,11 +809,10 @@ index 053caee..d4d385f 100644
 +        memory_region_init_alias(alias->mr, OBJECT(s), "w810.xram-mirror", target->mr, 0, alias->size);
 +        memory_region_add_subregion(get_system_memory(), alias->base, alias->mr);
 +        g_ptr_array_add(s->regions, alias);
-+    }
+     }
      if (qdict_haskey(state, "registers")) {
          QList *registers = qobject_to(QList, qdict_get(state, "registers"));
-         QListEntry *reg;
-@@ -1196,6 +1287,15 @@ void load_state(DB2010MachineState *s)
+@@ -1196,6 +1290,15 @@ void load_state(DB2010MachineState *s)
          s->startup->startup_status_initial = initial; s->has_startup_status = true;
          declare_mmio_page(s, 0xf905005c);
      }
@@ -2164,6 +2167,59 @@ index 4fc45e2..e44e10c 100644
      uint64_t transitions, applied_at, scans, acknowledgements;
  } DB2010Keypad;
  const DB2010RegMap *dbkey_map(void);
+diff --git a/hw/arm/db2010-kgen.c b/hw/arm/db2010-kgen.c
+index bf9c267..28e0907 100644
+--- a/hw/arm/db2010-kgen.c
++++ b/hw/arm/db2010-kgen.c
+@@ -47,7 +47,8 @@ void dbk_init(uint8_t *ctx)
+     static const uint32_t iv[] = {
+         0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0
+     };
+-    memset(ctx, 0, 92);
++    /* Native Init resets chaining words and count, not the pending buffer. */
++    memset(ctx, 0, 28);
+     for (unsigned i = 0; i < 5; i++) {
+         stl_le_p(ctx + 4 * i, iv[i]);
+     }
+@@ -57,6 +58,7 @@ bool dbk_update(uint8_t *ctx, const uint8_t *data, size_t size)
+ {
+     uint64_t bits = ldq_le_p(ctx + 20);
+     unsigned used = (bits / 8) % 64;
++    bool compressed = false;
+     if (bits % 8) {
+         return false;
+     }
+@@ -67,10 +69,16 @@ bool dbk_update(uint8_t *ctx, const uint8_t *data, size_t size)
+         data += n; size -= n; used += n;
+         if (used == 64) {
+             dbk_compress(ctx, ctx + 28);
++            compressed = true;
+             used = 0;
+         }
+     }
+-    memset(ctx + 28 + used, 0, 64 - used);
++    /* Native short Update writes only appended bytes. At a block boundary
++     * retain the old synthetic compression behavior: hardware output and
++     * its buffer side effects are not yet established. */
++    if (compressed) {
++        memset(ctx + 28 + used, 0, 64 - used);
++    }
+     return true;
+ }
+
+diff --git a/hw/arm/db2010-kgen.h b/hw/arm/db2010-kgen.h
+index 2752e59..df4b1c2 100644
+--- a/hw/arm/db2010-kgen.h
++++ b/hw/arm/db2010-kgen.h
+@@ -1,5 +1,6 @@
+-/* Explicit synthetic SHA-1 state, NOT recovered DB2010 KGEN ROM behavior.
+- * Assumed layout: LE chaining words20 / LE bit count8 / pending buffer64.
++/* Synthetic SHA-1 state. Native ROM comparisons confirm the 28-byte
++ * Init and sub-block Update layout: LE chaining words20 / LE bit count8 /
++ * pending buffer64. Full-block compression and Final remain hypotheses.
+  * No entropy source, chip secret, MMIO device or ROM timing is supplied.
+  * SPDX-License-Identifier: GPL-2.0-or-later
+  */
 diff --git a/hw/arm/db2010-memory-contracts.c b/hw/arm/db2010-memory-contracts.c
 index ae1a8f6..4c79aac 100644
 --- a/hw/arm/db2010-memory-contracts.c
@@ -3786,14 +3842,16 @@ index de188da..bb762e0 100644
          if (r->initial) {
              memcpy(data, r->initial, r->size);
 diff --git a/hw/arm/db2010-rom.c b/hw/arm/db2010-rom.c
-index 8402ce4..58765d0 100644
+index 8402ce4..da9d8f7 100644
 --- a/hw/arm/db2010-rom.c
 +++ b/hw/arm/db2010-rom.c
-@@ -15,7 +15,16 @@ void synthetic_hash_api(DB2010MachineState *s, CPUARMState *env, uint32_t pc,
+@@ -15,7 +15,18 @@ void synthetic_hash_api(DB2010MachineState *s, CPUARMState *env, uint32_t pc,
      DB2010Region *r = find_region(s, address, 92);
      DB2010Region *code = find_region(s, caller, 2);
      uint8_t context[92], digest[20];
 -    if (!env->thumb || size != 2 || env->regs[14] != (caller + 2) + 1 ||
++    unsigned used = 0;
++    bool compressed = false;
 +    static int permissive = -1;
 +    if (permissive < 0) { permissive = getenv("W810_ROM_PERMISSIVE") != NULL; }
 +    if (permissive) {
@@ -3807,7 +3865,75 @@ index 8402ce4..58765d0 100644
          env->regs[init ? 1 : final ? 2 : 3] != pc + 1 || !code ||
          lduw_le_p((uint8_t *)memory_region_get_ram_ptr(code->mr) + caller - code->base) !=
              (init ? 0x4788 : final ? 0x4790 : 0x4798)) {
-@@ -125,3 +134,187 @@ void synthetic_etx(DB2010MachineState *s, CPUARMState *env, uint32_t pc,
+@@ -35,11 +46,23 @@ void synthetic_hash_api(DB2010MachineState *s, CPUARMState *env, uint32_t pc,
+         dbk_init(context);
+     } else {
+         DB2010Region *input = length ? find_region(s, source, length) : NULL;
+-        for (unsigned i = 0; i < 92; i++) {
++        /* The unused tail is not initialized by native Init. Check only
++         * the header and the pending input consumed by this operation. */
++        for (unsigned i = 0; i < 28; i++) {
+             if (s->research_guards && !r->known[address - r->base + i]) {
+                 db2010_stop(s, sha ? "synthetic_sha_unknown_context" : "synthetic_kgen_unknown_context", address + i, 92);
+             }
+         }
++        memcpy(context, (uint8_t *)memory_region_get_ram_ptr(r->mr) + address - r->base, 92);
++        used = (ldq_le_p(context + 20) / 8) % 64;
++        compressed = final || length >= 64 - used;
++        if (compressed) {
++            for (unsigned i = 28; i < 28 + used; i++) {
++                if (s->research_guards && !r->known[address - r->base + i]) {
++                    db2010_stop(s, sha ? "synthetic_sha_unknown_context" : "synthetic_kgen_unknown_context", address + i, 92);
++                }
++            }
++        }
+         if (length && (!input ||
+             !((source >= 0x44020000 && (uint64_t)source + length <= 0x46000000) ||
+               (source >= 0x4c000000 && (uint64_t)source + length <= 0x4c800000)))) {
+@@ -57,14 +80,30 @@ void synthetic_hash_api(DB2010MachineState *s, CPUARMState *env, uint32_t pc,
+                 db2010_stop(s, sha ? "synthetic_sha_nor_not_array" : "synthetic_kgen_nor_not_array", source + i, length);
+             }
+         }
+-        memcpy(context, (uint8_t *)memory_region_get_ram_ptr(r->mr) + address - r->base, 92);
+         if (final ? !dbk_final(context, digest) : !dbk_update(context, length ?
+                 (uint8_t *)memory_region_get_ram_ptr(input->mr) + source - input->base : NULL, length)) {
+             db2010_stop(s, sha ? "synthetic_sha_context_format_unmodeled" : "synthetic_kgen_context_format_unmodeled", address, 92);
+         }
+     }
+-    memcpy((uint8_t *)memory_region_get_ram_ptr(r->mr) + address - r->base, context, 92);
+-    memset(r->known + address - r->base, 1, 92);
++    uint8_t *guest = (uint8_t *)memory_region_get_ram_ptr(r->mr) + address - r->base;
++    uint8_t *known = r->known + address - r->base;
++    if (compressed) {
++        memcpy(guest, context, 92);
++        memset(known, 1, 92);
++    } else {
++        memcpy(guest, context, 28);
++        memset(known, 1, 28);
++        if (!init && length) {
++            memcpy(guest + 28 + used, context + 28 + used, length);
++            memset(known + 28 + used, 1, length);
++        }
++    }
++    if (init) {
++        /* Both native Init entries leave R1 at the last chaining word,
++         * set Z, clear N, and preserve C/V and the other registers. */
++        env->regs[1] = ldl_le_p(context + 16);
++        env->NF = env->ZF = 0;
++    }
+     if (final) {
+         memcpy((uint8_t *)memory_region_get_ram_ptr(output->mr) + destination - output->base, digest, 20);
+         memset(output->known + destination - output->base, 1, 20);
+@@ -80,7 +119,7 @@ void synthetic_hash_api(DB2010MachineState *s, CPUARMState *env, uint32_t pc,
+         else if (final) { s->kgen_finals++; }
+         else { s->kgen_updates++; s->kgen_bytes += length; }
+     }
+-    /* Preserve flags and all registers except PC, returning to native LR.
++    /* Update/Final register and flag side effects remain unmodeled.
+      * ROM instruction/time cost is deliberately unspecified (zero modeled).
+      * This synthetic call is not counted as an executed ROM instruction. */
+     env->regs[15] = env->regs[14] & ~1u;
+@@ -125,3 +164,187 @@ void synthetic_etx(DB2010MachineState *s, CPUARMState *env, uint32_t pc,
      env->regs[0] = 0; env->regs[15] = env->regs[14] & ~1u;
      cpu_loop_exit_noexc(CPU(s->cpu));
  }
@@ -3926,7 +4052,7 @@ index 8402ce4..58765d0 100644
 +
 +static void kg3_transform(void)
 +{
-+    uint8_t ctx[92];
++    uint8_t ctx[92] = { 0 };
 +    dbk_init(ctx);
 +    if (kg3.seed) {
 +        uint8_t s[4] = { kg3.seed & 0xff, (kg3.seed >> 8) & 0xff,
@@ -3996,18 +4122,19 @@ index 8402ce4..58765d0 100644
 +    }
 +}
 diff --git a/hw/arm/db2010-rtc.c b/hw/arm/db2010-rtc.c
-index f0e55cb..8af558f 100644
+index f0e55cb..abed682 100644
 --- a/hw/arm/db2010-rtc.c
 +++ b/hw/arm/db2010-rtc.c
-@@ -1,5 +1,7 @@
+@@ -1,5 +1,8 @@
  /* Compiled DB2010 component. SPDX-License-Identifier: GPL-2.0-or-later */
  #include "qemu/osdep.h"
++#include "qemu/error-report.h"
 +#include "hw/core/cpu.h"
 +#include "target/arm/cpu.h"
  #include "qemu/bswap.h"
  #include "qobject/qdict.h"
  #include "qobject/qlist.h"
-@@ -124,7 +126,22 @@ static const char *dbrtc_field(DB2010RtcAccessContext *ctx, unsigned offset,
+@@ -124,7 +127,22 @@ static const char *dbrtc_field(DB2010RtcAccessContext *ctx, unsigned offset,
      if (offset == 0) { *value = (uint64_t)ticks & 255; return NULL; }
      if (offset == 2) { *value = ((uint64_t)ticks >> 8) & 127; return NULL; }
      if (offset == 20) { *value = t->state.control; return NULL; }
@@ -4031,7 +4158,7 @@ index f0e55cb..8af558f 100644
      g_autoptr(GDateTime) epoch = g_date_time_new_utc(2000, 1, 1, 0, 0, 0);
      g_autoptr(GDateTime) now = g_date_time_add_seconds(epoch,
          t->state.calendar_adjust_seconds + (int64_t)((uint64_t)ticks / 32768));
-@@ -196,6 +213,9 @@ const DB2010RegMap *dbrtc_map(void)
+@@ -196,6 +214,9 @@ const DB2010RegMap *dbrtc_map(void)
          RTC_WORD(0), RTC_WORD(2), RTC_WORD(4), RTC_WORD(6), RTC_WORD(8),
          RTC_WORD(12), RTC_WORD(14), RTC_WORD(16), RTC_WORD(18),
          RTC_WORD(20), RTC_WORD(30),
@@ -5071,3 +5198,104 @@ index a5382b3..cda7faf 100644
    'db2010-audio-resample.c',
    'db2010-audio-samples.c',
    'db2010-audio-output.c',
+diff --git a/tests/unit/meson.build b/tests/unit/meson.build
+index 885df4c..4d22b0f 100644
+--- a/tests/unit/meson.build
++++ b/tests/unit/meson.build
+@@ -50,6 +50,7 @@ tests = {
+   'test-interval-tree': [],
+   'test-fifo': [],
+   'test-envlist': [],
++  'test-db2010-kgen': ['../../hw/arm/db2010-kgen.c'],
+ }
+
+ if have_system or have_tools
+diff --git a/tests/unit/test-db2010-kgen.c b/tests/unit/test-db2010-kgen.c
+new file mode 100644
+index 0000000..1bc13fb
+--- /dev/null
++++ b/tests/unit/test-db2010-kgen.c
+@@ -0,0 +1,83 @@
++/* DB2010 synthetic hash model regression tests. No ROM data is required.
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#include "qemu/osdep.h"
++#include "../../hw/arm/db2010-kgen.h"
++
++static void test_init(void)
++{
++    static const uint32_t iv[] = {
++        0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0
++    };
++    for (unsigned fill = 0; fill <= 0xff; fill += 0x55) {
++        uint8_t guarded[94];
++        uint8_t *ctx = guarded + 1;
++        memset(guarded, fill, sizeof(guarded));
++        dbk_init(ctx);
++        for (unsigned i = 0; i < G_N_ELEMENTS(iv); i++) {
++            g_assert_cmphex((uint32_t)ldl_le_p(ctx + 4 * i), ==, iv[i]);
++        }
++        g_assert_cmpuint(ldq_le_p(ctx + 20), ==, 0);
++        for (unsigned i = 28; i < 92; i++) {
++            g_assert_cmphex(ctx[i], ==, fill);
++        }
++        g_assert_cmphex(guarded[0], ==, fill);
++        g_assert_cmphex(guarded[93], ==, fill);
++    }
++}
++
++static void test_short_update(void)
++{
++    uint8_t a[92], b[92], input[63], before[92];
++    for (unsigned i = 0; i < sizeof(input); i++) {
++        input[i] = i;
++    }
++    for (unsigned len = 0; len <= sizeof(input); len++) {
++        memset(a, 0xaa, sizeof(a));
++        memset(b, 0xaa, sizeof(b));
++        dbk_init(a);
++        dbk_init(b);
++        memcpy(before, a, sizeof(a));
++        g_assert_true(dbk_update(a, len ? input : NULL, len));
++        g_assert_true(dbk_update(b, input, len / 2));
++        g_assert_true(dbk_update(b, input + len / 2, len - len / 2));
++        g_assert_cmpmem(a, sizeof(a), b, sizeof(b));
++        g_assert_cmpmem(a, 20, before, 20);
++        g_assert_cmpuint(ldq_le_p(a + 20), ==, len * 8);
++        g_assert_cmpmem(a + 28, len, input, len);
++        g_assert_cmpmem(a + 28 + len, 64 - len, before + 28 + len, 64 - len);
++    }
++}
++
++static void test_model_digest(void)
++{
++    /* Standard SHA-1 vectors exercise the existing software fallback.
++     * They are NOT claims about the DB2010 hardware transform. */
++    uint8_t ctx[92], digest[20], data[129];
++    for (unsigned i = 0; i < sizeof(data); i++) {
++        data[i] = i;
++    }
++    for (unsigned len = 0; len <= sizeof(data); len++) {
++        gsize expected_len = 20;
++        uint8_t expected[20];
++        GChecksum *sum = g_checksum_new(G_CHECKSUM_SHA1);
++        g_checksum_update(sum, data, len);
++        g_checksum_get_digest(sum, expected, &expected_len);
++        g_checksum_free(sum);
++        memset(ctx, 0xa5, sizeof(ctx));
++        dbk_init(ctx);
++        g_assert_true(dbk_update(ctx, data, len / 2));
++        g_assert_true(dbk_update(ctx, data + len / 2, len - len / 2));
++        g_assert_true(dbk_final(ctx, digest));
++        g_assert_cmpmem(digest, sizeof(digest), expected, expected_len);
++    }
++}
++
++int main(int argc, char **argv)
++{
++    g_test_init(&argc, &argv, NULL);
++    g_test_add_func("/db2010/kgen/init", test_init);
++    g_test_add_func("/db2010/kgen/short-update", test_short_update);
++    g_test_add_func("/db2010/kgen/fallback-digest", test_model_digest);
++    return g_test_run();
++}

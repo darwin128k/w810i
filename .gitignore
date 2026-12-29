@@ -4,3 +4,6 @@ subprojects/*
 !subprojects/lh
 __pycache__/
 *.log
+
+# User-supplied DB2010 SoC ROM is not distributed with the project.
+/firmware/bootrom2010.raw

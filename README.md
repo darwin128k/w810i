@@ -130,6 +130,32 @@ meson test -C build phone       # checks, no emulator needed
 
 Another work folder or WSL distribution: `meson setup build -Dwork=/path -Ddistro=Name`.
 
+### DB2010 ROM model
+
+The default is self-contained; no Boot ROM dump is needed. Native-ROM comparisons
+confirmed that KGEN and SHA Init set only the 28-byte header of their 92-byte
+context, leaving the pending buffer unchanged. Sub-block Update appends bytes
+and updates the 64-bit bit count without zeroing the unused buffer. Both Init
+entries also reproduce the observed register and condition flag effects.
+Full-block processing and Final access a hardware peripheral and still use
+the previous synthetic SHA-1 approximation; its correctness is not established
+against the physical chip.
+
+The QEMU patch includes independent regression tests, runnable from the QEMU
+build directory via `ninja tests/unit/test-db2010-kgen` and
+`tests/unit/test-db2010-kgen`.
+
+### Optional native Boot ROM (experimental)
+
+If you have the independently obtained 16 KiB DB2010 Boot ROM, keep it outside
+the repository and pass its absolute path inside
+Linux/WSL, e.g. `build/w810phone desk --bootrom /home/me/bootrom2010.raw`. The tested dump is
+identified by SHA-256 `0e7576685c4e08e3d0904b67f2ceec32c7fa5acc191f417ba40fd317bdf39b7b`.
+The launcher rejects other dumps rather than silently using a guessed ROM. This maps the ROM as
+read-only at `0xffff0000` and removes the synthetic KGEN API hooks for that run. It does **not** make
+the hardware security engine accurate: its MMIO model is still an assumption. Do not use this mode
+with an important existing phone save until you have tested a separate phone. No ROM is distributed.
+
 ## Run
 
 ```sh
@@ -164,6 +190,7 @@ or PipeWire install `libasound2-plugins`).
 | `--shift 2..6` | Phone processor speed, 3 by default; lower is faster |
 | `--card MB` | Size of a new memory card, 16–2048, 512 by default; `0` for no card |
 | `--mute` | No sound |
+| `--bootrom FILE` | Experimental original DB2010 Boot ROM (16 KiB, absolute Linux/WSL path) |
 | `--work DIR` | Work folder (or the `W810_WORK` variable), also for `w810fw` |
 | `--distro`, `--qemu`, `--log` | WSL distribution, emulator program name, emulator log |
 | `--do "STEPS"` | Test script: `wait:ms tap:key click:key touch:x,y menu:number shot:file stats` |
@@ -255,6 +282,7 @@ test/            checks
 - [qemu-db2010](https://github.com/danylokos/qemu-db2010) by danylokos, the machine this work grew from
 - Phone photo by Rich Niewiroski Jr., [CC BY 2.5](https://creativecommons.org/licenses/by/2.5), edited
 - The no-SIM patch by IronMaster
+- Thanks to Vadim Yanitskiy for providing the DB2010 Boot ROM dump used to validate the emulator model. The dump is not distributed with this project.
 
 Details and terms are in [licenses/README.md](licenses/README.md).
 

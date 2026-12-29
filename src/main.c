@@ -640,7 +640,7 @@ static bool setup(App *a, float scale)
 static int usage(void)
 {
     fprintf(stderr, "w810phone [ВАРИАНТ] [--scale N] [--shift 2..6] [--card МБ] [--mute]\n"
-                    "          [--work ПАПКА] [--distro WSL] [--qemu ИМЯ] [--log ФАЙЛ] [--do \"ШАГИ\"]\n");
+                    "          [--work ПАПКА] [--distro WSL] [--qemu ИМЯ] [--bootrom ФАЙЛ] [--log ФАЙЛ] [--do \"ШАГИ\"]\n");
     return 2;
 }
 static bool safe_name(const char *s) { return *s && s[0] != '-' && !s[strspn(s, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")]; }
@@ -666,6 +666,7 @@ int main(int argc, char **argv)
         else if (!strcmp(o, "--distro")) { c.distro = v; }
         else if (!strcmp(o, "--qemu")) { c.qemu = v; }
         else if (!strcmp(o, "--log")) { c.log = v; }
+        else if (!strcmp(o, "--bootrom")) { c.bootrom = v; }
         else if (!strcmp(o, "--do")) { a->script = script = strdup(v); }
         else { return usage(); }
     }
