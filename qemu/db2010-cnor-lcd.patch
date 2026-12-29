@@ -1,0 +1,104 @@
+--- a/hw/arm/db2010-config.c
++++ b/hw/arm/db2010-config.c
+@@ -832,9 +832,17 @@
+     if (qdict_haskey(state, "pdi")) {
+         QDict *pdi = qobject_to(QDict, qdict_get(state, "pdi"));
+         const char *profile = pdi ? qdict_get_try_str(pdi, "profile") : NULL;
+-        if (!pdi || qdict_size(pdi) != 1 || !profile || (strcmp(profile, "r61500-write-packets") && strcmp(profile, "r61500-write-packets-retained-latches"))) {
++        bool native_pio = profile && !strcmp(profile, "w810-r61500-native-pio");
++        if (!pdi || qdict_size(pdi) != 1 || !profile ||
++            (!native_pio && strcmp(profile, "r61500-write-packets") &&
++             strcmp(profile, "r61500-write-packets-retained-latches"))) {
+             error_report("db2010: unsupported PDI profile"); exit(EXIT_FAILURE);
+         }
++        if (native_pio && (!s->native_mmu || qdict_haskey(state, "pl080_dma"))) {
++            error_report("db2010: native W810 PIO panel requires native MMU without DMA");
++            exit(EXIT_FAILURE);
++        }
++        s->display->pdi.config.native_w810_pio = native_pio;
+         s->display->pdi.config.retained_latches = !strcmp(profile, "r61500-write-packets-retained-latches");
+         s->display->has_pdi = true; declare_mmio_page(s, 0xf7000100);
+     }
+@@ -1335,7 +1343,8 @@
+     s->power->w810_startup_release = s->has_nor && s->nor->uniform64;
+     s->i2c->pmic->config.w810_polled_startup = s->has_nor && s->nor->uniform64;
+     s->timer->config.w810_pending_clear = s->has_nor && s->nor->uniform64;
+-    s->display->pdi.config.w810_cold_latches = s->has_nor && s->nor->uniform64;
++    s->display->pdi.config.w810_cold_latches = (s->has_nor && s->nor->uniform64) ||
++        s->display->pdi.config.native_w810_pio;
+     load_register_contracts(s, state);
+     if (s->has_nor && !s->nor->mr) {
+         error_report("db2010: NOR configuration lacks its prepared array region");
+--- a/hw/arm/db2010-display.c
++++ b/hw/arm/db2010-display.c
+@@ -31,7 +31,8 @@
+     const char *fault = dbpdi_access(&preview, a->address, a->size, a->now,
+                                      a->write, &a->value);
+     if (fault) { return fault; }
+-    if (s->dma->config.display_partial && preview.state.transfers != s->pdi.state.transfers) {
++    if ((s->dma->config.display_partial || s->pdi.config.native_w810_pio) &&
++        preview.state.transfers != s->pdi.state.transfers) {
+         fault = dbpanel_check(s->panel, &preview);
+         if (fault) {
+             if (preview.config.w810_cold_latches) {
+@@ -46,7 +47,7 @@
+     uint64_t prior = s->pdi.state.transfers;
+     fault = dbpdi_access(&s->pdi, a->address, a->size, a->now, a->write, &a->value);
+     if (a->write && a->address == 0xf70001dc && s->pdi.state.transfers != prior) {
+-        if (s->dma->config.display_partial) {
++        if (s->dma->config.display_partial || s->pdi.config.native_w810_pio) {
+             unsigned before=s->panel->w810_frames;
+             dbpanel_packet(s->panel, &s->pdi);
+             if (s->pdi.config.w810_cold_latches && s->panel->w810_frames != before) {
+@@ -321,7 +322,8 @@
+ {
+ 
+         QDict *pdi = qdict_new();
+-        qdict_put_str(pdi, "profile", model->pdi.config.retained_latches ? "r61500-write-packets-retained-latches" : "r61500-write-packets");
++        qdict_put_str(pdi, "profile", model->pdi.config.native_w810_pio ? "w810-r61500-native-pio" :
++                      model->pdi.config.retained_latches ? "r61500-write-packets-retained-latches" : "r61500-write-packets");
+         qdict_put_str(pdi, "completion", "atomic-write-with-2048ns-busy");
+         qdict_put_int(pdi, "busy_deadline_ns", model->pdi.state.busy_until);
+         qdict_put_int(pdi, "busy_reads", model->pdi.state.busy_reads);
+@@ -364,7 +366,7 @@
+         }
+         qdict_put_int(pdi, "control", model->pdi.state.control);
+         qdict_put_int(pdi, "config", model->pdi.state.config);
+-        if (model->dma->config.display_partial) {
++        if (model->dma->config.display_partial || model->pdi.config.native_w810_pio) {
+             QDict *panel = qdict_new(); QList *regs = qlist_new();
+             for (unsigned i = 0; i < G_N_ELEMENTS(model->panel->regs); i++) {
+                 if (model->panel->known[i]) { qlist_append_int(regs, model->panel->regs[i]); }
+@@ -374,7 +376,8 @@
+             qdict_put_int(panel, "cursor", model->panel->cursor);
+             qdict_put_bool(panel, "cursor_known", model->panel->cursor_known);
+             qdict_put_int(panel, "known_pixels", model->panel->known_pixels);
+-            qdict_put_str(panel, "profile", "r61500-7230-af00-db00-retained-gram");
++            qdict_put_str(panel, "profile", model->pdi.config.native_w810_pio ?
++                          "w810-r61500-native-pio" : "r61500-7230-af00-db00-retained-gram");
+             qdict_put(pdi, "panel", panel);
+         }
+         qdict_put(pdi, "transfers", qobject_ref(model->pdi_transfers));
+--- a/hw/arm/db2010-pdi.c
++++ b/hw/arm/db2010-pdi.c
+@@ -216,6 +216,10 @@
+ }
+ static const char *pdi_trigger_action(void *opaque, const DB2010DecodedAccess *d, DB2010Access *a)
+ {
++    DB2010Pdi *p = opaque;
++    if (p->config.native_w810_pio && a->value != 1) {
++        return "native_w810_pio_dma_unsupported";
++    }
+     DB2010PdiEvent e = {.kind = a->value == 1 ? DBPDI_TRIGGER_PACKET : DBPDI_TRIGGER_DMA,
+                         .count = a->now, .value = &a->value};
+     return dbpdi_dispatch(opaque, &e);
+--- a/hw/arm/db2010-pdi.h
++++ b/hw/arm/db2010-pdi.h
+@@ -11,6 +11,7 @@
+     bool repeat_frames;
+     bool retained_latches;
+     bool w810_cold_latches;
++    bool native_w810_pio; /* Explicit firmware-free panel transport. */
+ } DB2010PdiConfig;
+ typedef enum DB2010PdiDmaState { DBPDI_DMA_IDLE = 0, DBPDI_DMA_ARMED = 1 } DB2010PdiDmaState;
+ typedef struct DB2010PdiRuntime {

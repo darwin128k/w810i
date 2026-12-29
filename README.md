@@ -341,3 +341,15 @@ integration test is the [CNOR DB2010 smoke target](https://github.com/darwin128k
 which boots protected processes, handles faults and performs real timer-driven
 user preemption. The existing synthetic KGEN regression tests also pass.
 No original firmware or Boot ROM is included or required for these checks.
+
+### Optional firmware-free LCD profile
+
+The separate CNOR emulator build now also applies `qemu/db2010-cnor-lcd.patch`.
+A prepared state can explicitly select `"pdi": {"profile": "w810-r61500-native-pio"}`
+only with the native ARM926 MMU profile and without PL080 DMA configuration.
+It reuses the already modeled W810i PIO packet and window/GRAM behavior,
+without coupling panel selection to a NOR firmware image. Default firmware
+mode and the older native-MMU headless profile remain unchanged.
+The optional LCD experiment uses the independent CNOR main repository's
+LCD driver and QMP panel verification; the existing submodule pin remains
+the previously validated headless/protected-process baseline.

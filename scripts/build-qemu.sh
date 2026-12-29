@@ -24,6 +24,7 @@ case "$profile" in
 esac
 patch=$root/qemu/db2010-w810.patch
 cnor_patch=$root/qemu/db2010-cnor.patch
+cnor_lcd_patch=$root/qemu/db2010-cnor-lcd.patch
 url=https://github.com/danylokos/qemu-db2010.git
 base=60db24c5ce984972a8d57a17ba61edafd08e09a2
 
@@ -39,7 +40,7 @@ cd "$src"
 # Каждая сборка начинается с чистой основы. Свои правки в этой папке не потеряются молча.
 sum=$(sha256sum "$patch" | cut -d' ' -f1)
 if [ "$profile" = cnor ]; then
-    sum=$(sha256sum "$patch" "$cnor_patch" | sha256sum | cut -d' ' -f1)
+    sum=$(sha256sum "$patch" "$cnor_patch" "$cnor_lcd_patch" | sha256sum | cut -d' ' -f1)
 fi
 if [ "$(cat .git/w810i-patch 2>/dev/null)" != "$sum" ]; then
     if git rev-parse -q --verify HEAD >/dev/null; then
@@ -52,6 +53,7 @@ if [ "$(cat .git/w810i-patch 2>/dev/null)" != "$sum" ]; then
     git apply --whitespace=nowarn "$patch"
     if [ "$profile" = cnor ]; then
         git apply --whitespace=nowarn "$cnor_patch"
+        git apply --whitespace=nowarn "$cnor_lcd_patch"
     fi
     echo "$sum" > .git/w810i-patch
 fi

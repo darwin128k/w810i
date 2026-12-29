@@ -110,12 +110,16 @@ state incompatible in_ram ', "mmu_profile": "native-arm926", "section_table": {}
 state invalid_ram in_ram ', "mmu_profile": "native-arm926"'
 sed -i 's/"size": 16777216/"size": 33554432/' "$tmp/invalid_ram.json"
 state guarded in_ram ', "mmu_profile": "native-arm926"'
-sed -i 's/"research_guards": false/"research_guards": true/' "$tmp/guarded.json" 
+sed -i 's/"research_guards": false/"research_guards": true/' "$tmp/guarded.json"
 
+state pio_legacy in_ram ', "pdi": {"profile": "w810-r61500-native-pio"}'
+state pio_dma in_ram ', "mmu_profile": "native-arm926", "pdi": {"profile": "w810-r61500-native-pio"}, "pl080_dma": {}'
 check_stop firmware region_translation_table_unmodeled
 check_stop invalid_root native_mmu_root_outside_ram
 check_invalid invalid_profile 'unsupported MMU profile'
 check_invalid incompatible 'native MMU is incompatible with section_table'
 check_invalid invalid_ram 'native MMU requires only writable W810 external RAM'
 check_invalid guarded 'native MMU requires research-guards=off' on
-echo 'DB2010 native-MMU profile boundary checks passed'
+check_invalid pio_legacy 'native W810 PIO panel requires native MMU without DMA'
+check_invalid pio_dma 'native W810 PIO panel requires native MMU without DMA'
+echo 'DB2010 native-MMU and panel profile boundary checks passed'
